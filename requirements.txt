@@ -1,4 +1,5 @@
 flask
 requests
+curl_cffi<0.17.0
 cryptography
 werkzeug
