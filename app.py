@@ -45,9 +45,24 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # CONFIG
 # --------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "app.db")
+DEFAULT_DB_PATH = os.path.join(BASE_DIR, "app.db")
+TMP_DB_PATH = "/tmp/app.db"
 KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
 TMP_KEY_PATH = "/tmp/fernet.key"
+
+
+def resolve_db_path():
+    for candidate in (DEFAULT_DB_PATH, TMP_DB_PATH):
+        try:
+            conn = sqlite3.connect(candidate, timeout=30)
+            conn.close()
+            return candidate
+        except sqlite3.OperationalError:
+            continue
+    return TMP_DB_PATH
+
+
+DB_PATH = resolve_db_path()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
@@ -140,6 +155,9 @@ def init_db():
     """)
     c.commit()
     c.close()
+
+
+init_db()
 
 
 def now_iso():
