@@ -47,6 +47,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "app.db")
 KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
+TMP_KEY_PATH = "/tmp/fernet.key"
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
@@ -77,16 +78,22 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 def get_fernet():
     if os.environ.get("FERNET_KEY"):
         return Fernet(os.environ["FERNET_KEY"].encode())
-    if os.path.exists(KEY_PATH):
-        with open(KEY_PATH, "rb") as f:
-            return Fernet(f.read().strip())
+    for path in (KEY_PATH, TMP_KEY_PATH):
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                return Fernet(f.read().strip())
     k = Fernet.generate_key()
-    with open(KEY_PATH, "wb") as f:
-        f.write(k)
-    try:
-        os.chmod(KEY_PATH, 0o600)
-    except Exception:
-        pass
+    for path in (KEY_PATH, TMP_KEY_PATH):
+        try:
+            with open(path, "wb") as f:
+                f.write(k)
+            try:
+                os.chmod(path, 0o600)
+            except Exception:
+                pass
+            return Fernet(k)
+        except OSError:
+            continue
     return Fernet(k)
 
 
