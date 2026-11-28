@@ -1,994 +1,1566 @@
-#!/usr/bin/env python3
 """
-Flock — reciprocal member exchange (no auto-follow API).
+flockone — follow-exchange network
+Single-file Flask app.
 
-PIN login (OAuth 1.0a) → live pool of linked members → pair matches →
-user follows on X via intent link → we verify → credit only on mutual FB.
-Free-riders lose pool priority and can be locked out of Start.
+MODEL
+-----
+* Every registered user contributes their cookies to a shared pool.
+* When user A clicks "Start", the app uses OTHER members' cookies to
+  follow @A, distributed evenly across the pool.
+* Rate: 40 followers/hour for A (per recipient), 40 follows/hour per
+  donor cookie (per X's own limits), 90s gap between follows for A.
+* Each (donor, recipient) pair follows at most once — no unfollow loops.
+
+DISCLAIMER / READ BEFORE RUNNING
+--------------------------------
+* Automating follows violates X's ToS. Accounts doing this get flagged.
+* You are storing users' `auth_token` cookies = full account access.
+  They are encrypted at rest with a key next to the DB. Production needs
+  proper key management, retention limits, audit logs, and a written
+  security policy. Never log raw cookies.
+* By registering, a user agrees their cookies will follow other members.
+  State this clearly and loudly.
+
+Run:
+    pip install flask requests cryptography werkzeug
+    python app.py
 """
-
-from __future__ import annotations
 
 import os
-import sqlite3
+import re
+import json
 import time
-from functools import wraps
+import sqlite3
+import secrets
+import threading
+from datetime import datetime, timedelta
 
 import requests
-from flask import Flask, g, jsonify, redirect, render_template_string, request, session, url_for
-from requests_oauthlib import OAuth1, OAuth1Session
+from flask import (Flask, request, session, redirect, url_for,
+                   render_template_string, jsonify, flash)
+from cryptography.fernet import Fernet
+from werkzeug.security import generate_password_hash, check_password_hash
 
-SECRET_KEY = os.environ.get("FLOCK_SECRET", "dev-only-change-me")
-TWITTER_API_KEY = "KBBYa09PpqRMJFQ2c7iP6vIOu"
-TWITTER_API_SECRET = "fncXCYchvOVRGx2nYu1NIPktIx8D1D8r538Efo9BqdiVBOzahQ"
+# --------------------------------------------------------------------------
+# CONFIG
+# --------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "app.db")
+KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
 
-MAX_CREDITS = 30
-HOUR_SECONDS = int(os.environ.get("FLOCK_HOUR", "3600"))
-PIN_TTL = 7200
-MATCH_TTL = 48 * 3600          # pending pair expires after 48h
-MIN_RECIP_RATIO = 0.5          # below this → deprioritized / may be locked
-MIN_ACTIONS_FOR_LOCK = 5       # need some history before lock applies
-START_BATCH = 5                # pairs opened per Start click (capped by credits)
+FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
+DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
+MIN_GAP_SECONDS = int(3600 / FOLLOWS_PER_HOUR)   # 90s between follows for one recipient
+COOLDOWN_ON_429 = 15 * 60                        # pause a donor after rate limit
 
-REQUEST_TOKEN_URL = "https://api.twitter.com/oauth/request_token"
-AUTHORIZE_URL = "https://api.twitter.com/oauth/authorize"
-ACCESS_TOKEN_URL = "https://api.twitter.com/oauth/access_token"
-VERIFY_URL = "https://api.twitter.com/1.1/account/verify_credentials.json"
-FRIENDSHIP_URL = "https://api.twitter.com/1.1/friendships/show.json"
+MISES_PLAY_URL = "https://play.google.com/store/apps/details?id=site.mises.browser_stable"
+MISES_APPSTORE_URL = "https://apps.apple.com/us/app/mises-browser/id6451129542"
+COOKIES_EXT_URL = "https://chromewebstore.google.com/detail/cookies-getter/ijmmagcjjddbnllgkdkmjmajfkggbhoo"
 
-_IS_VERCEL = bool(os.environ.get("VERCEL"))
-DB_PATH = os.environ.get(
-    "FLOCK_DB",
-    "/tmp/flock.db"
-    if _IS_VERCEL
-    else os.path.join(os.path.dirname(os.path.abspath(__file__)), "flock.db"),
-)
+X_BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs"
+            "%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
+
+X_USER_BY_REST_ID_QUERY_ID = "xf3jd90KKBCUxdlI_tNHZw"   # rotate if 404s
+
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 app = Flask(__name__)
-app.secret_key = SECRET_KEY
-app.permanent_session_lifetime = 60 * 60 * 24 * 30
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 
+# --------------------------------------------------------------------------
+# CRYPTO
+# --------------------------------------------------------------------------
+def get_fernet():
+    if os.environ.get("FERNET_KEY"):
+        return Fernet(os.environ["FERNET_KEY"].encode())
+    if os.path.exists(KEY_PATH):
+        with open(KEY_PATH, "rb") as f:
+            return Fernet(f.read().strip())
+    k = Fernet.generate_key()
+    with open(KEY_PATH, "wb") as f:
+        f.write(k)
+    try:
+        os.chmod(KEY_PATH, 0o600)
+    except Exception:
+        pass
+    return Fernet(k)
+
+
+FERNET = get_fernet()
+
+
+# --------------------------------------------------------------------------
+# DATABASE
+# --------------------------------------------------------------------------
 def db():
-    if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH, timeout=30)
-        g.db.row_factory = sqlite3.Row
-        try:
-            g.db.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
-    return g.db
-
-
-@app.teardown_appcontext
-def close_db(_exc):
-    conn = g.pop("db", None)
-    if conn is not None:
-        conn.close()
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def init_db():
-    parent = os.path.dirname(DB_PATH)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            handle TEXT PRIMARY KEY,
-            name TEXT,
-            bio TEXT,
-            pin TEXT,
-            pin_at REAL,
-            req_token TEXT,
-            req_secret TEXT,
-            access_token TEXT,
-            access_secret TEXT,
-            credits INTEGER NOT NULL DEFAULT 30,
-            reset_at REAL,
-            given INTEGER NOT NULL DEFAULT 0,
-            received INTEGER NOT NULL DEFAULT 0,
-            expired INTEGER NOT NULL DEFAULT 0,
-            created_at REAL NOT NULL,
-            last_seen REAL NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS pairs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            a_handle TEXT NOT NULL,
-            b_handle TEXT NOT NULL,
-            a_done INTEGER NOT NULL DEFAULT 0,
-            b_done INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL DEFAULT 'pending',
-            created_at REAL NOT NULL,
-            completed_at REAL,
-            UNIQUE(a_handle, b_handle, status)
-        );
-        CREATE INDEX IF NOT EXISTS pairs_a ON pairs(a_handle, status);
-        CREATE INDEX IF NOT EXISTS pairs_b ON pairs(b_handle, status);
-        """
-    )
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
-    for col, typ, default in [
-        ("req_token", "TEXT", None),
-        ("req_secret", "TEXT", None),
-        ("access_token", "TEXT", None),
-        ("access_secret", "TEXT", None),
-        ("given", "INTEGER NOT NULL DEFAULT 0", 0),
-        ("received", "INTEGER NOT NULL DEFAULT 0", 0),
-        ("expired", "INTEGER NOT NULL DEFAULT 0", 0),
-        ("credits", "INTEGER NOT NULL DEFAULT 30", MAX_CREDITS),
-        ("reset_at", "REAL", None),
-    ]:
-        if col not in cols:
-            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
-    conn.commit()
-    conn.close()
+    c = db()
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        pw_hash TEXT NOT NULL,
+        cookies_enc BLOB NOT NULL,
+        x_username TEXT,
+        x_user_id TEXT,
+        running INTEGER DEFAULT 0,
+        cooldown_until TEXT,
+        last_error TEXT,
+        created_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pool_follows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        donor_user_id INTEGER NOT NULL,
+        recipient_user_id INTEGER NOT NULL,
+        status TEXT DEFAULT 'pending',
+        err TEXT,
+        updated_at TEXT,
+        UNIQUE(donor_user_id, recipient_user_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_pf_recipient
+        ON pool_follows(recipient_user_id, status);
+    CREATE INDEX IF NOT EXISTS idx_pf_donor
+        ON pool_follows(donor_user_id, status, updated_at);
+    """)
+    c.commit()
+    c.close()
 
 
-init_db()
+def now_iso():
+    return datetime.utcnow().isoformat()
 
 
-def login_required(fn):
-    @wraps(fn)
-    def wrap(*args, **kwargs):
-        if not session.get("handle"):
-            return redirect(url_for("home"))
-        return fn(*args, **kwargs)
-
-    return wrap
-
-
-def sanitize(raw: str) -> str:
-    return "".join(c for c in (raw or "").lstrip("@") if c.isalnum() or c == "_")[:15]
-
-
-def fmt(seconds: float) -> str:
-    s = max(0, int(seconds + 0.999))
-    return f"{s // 60:02d}:{s % 60:02d}"
-
-
-def get_user(handle: str):
-    return db().execute("SELECT * FROM users WHERE handle = ?", (handle,)).fetchone()
-
-
-def upsert_user(handle: str):
-    now = time.time()
-    if get_user(handle) is None:
-        db().execute(
-            """
-            INSERT INTO users (handle, name, bio, credits, created_at, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (handle, handle, "Flock member", MAX_CREDITS, now, now),
-        )
-        db().commit()
-    else:
-        db().execute("UPDATE users SET last_seen = ? WHERE handle = ?", (now, handle))
-        db().commit()
-
-
-def oauth1_for(u) -> OAuth1 | None:
-    if not u or not u["access_token"] or not u["access_secret"]:
-        return None
-    return OAuth1(
-        TWITTER_API_KEY,
-        TWITTER_API_SECRET,
-        u["access_token"],
-        u["access_secret"],
-    )
-
-
-def recip_ratio(u) -> float:
-    given = int(u["given"] or 0)
-    received = int(u["received"] or 0)
-    expired = int(u["expired"] or 0)
-    denom = given + expired
-    if denom <= 0:
-        return 1.0  # new users start neutral-good
-    # received follow-backs relative to outbound attempts
-    return received / max(denom, 1)
-
-
-def is_locked(u) -> bool:
-    """Chronic free-riders can't open new Start batches."""
-    given = int(u["given"] or 0)
-    received = int(u["received"] or 0)
-    expired = int(u["expired"] or 0)
-    total = given + expired
-    if total < MIN_ACTIONS_FOR_LOCK:
-        return False
-    return recip_ratio(u) < MIN_RECIP_RATIO and received < given * MIN_RECIP_RATIO
-
-
-def apply_reset(u):
-    now = time.time()
-    if u["reset_at"] and now >= u["reset_at"]:
-        db().execute(
-            "UPDATE users SET credits = ?, reset_at = NULL WHERE handle = ?",
-            (MAX_CREDITS, u["handle"]),
-        )
-        db().commit()
-        return get_user(u["handle"])
-    return u
-
-
-def expire_stale_pairs():
-    now = time.time()
-    cutoff = now - MATCH_TTL
-    rows = db().execute(
-        "SELECT * FROM pairs WHERE status = 'pending' AND created_at < ?",
-        (cutoff,),
-    ).fetchall()
-    for p in rows:
-        db().execute(
-            "UPDATE pairs SET status = 'expired' WHERE id = ?",
-            (p["id"],),
-        )
-        # punish both sides slightly on expiry of open pairs
-        for h in (p["a_handle"], p["b_handle"]):
-            db().execute(
-                "UPDATE users SET expired = expired + 1 WHERE handle = ?",
-                (h,),
-            )
-    if rows:
-        db().commit()
-
-
-def linked_users(exclude: str | None = None):
-    q = """
-        SELECT * FROM users
-        WHERE access_token IS NOT NULL AND access_token != ''
-          AND access_secret IS NOT NULL AND access_secret != ''
-    """
-    args: list = []
-    if exclude:
-        q += " AND handle != ?"
-        args.append(exclude)
-    rows = db().execute(q, args).fetchall()
-    # sort by reciprocity desc, then last_seen
-    scored = []
-    for r in rows:
-        if is_locked(r) and r["handle"] != exclude:
-            continue
-        scored.append((recip_ratio(r), r["last_seen"] or 0, r))
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-    return [r for _, _, r in scored]
-
-
-def stats():
-    now = time.time()
-    total = db().execute(
-        """
-        SELECT COUNT(*) c FROM users
-        WHERE access_token IS NOT NULL AND access_token != ''
-        """
-    ).fetchone()["c"]
-    active = db().execute(
-        """
-        SELECT COUNT(*) c FROM users
-        WHERE access_token IS NOT NULL AND access_token != ''
-          AND last_seen > ?
-        """,
-        (now - 86400,),
-    ).fetchone()["c"]
-    day = db().execute(
-        """
-        SELECT COUNT(*) c FROM users
-        WHERE access_token IS NOT NULL AND access_token != ''
-          AND created_at > ?
-        """,
-        (now - 86400,),
-    ).fetchone()["c"]
-    return {"total": total, "active": active, "day": day}
-
-
-def open_pair_exists(a: str, b: str) -> bool:
-    row = db().execute(
-        """
-        SELECT id FROM pairs
-        WHERE status = 'pending'
-          AND ((a_handle = ? AND b_handle = ?) OR (a_handle = ? AND b_handle = ?))
-        """,
-        (a, b, b, a),
-    ).fetchone()
-    return row is not None
-
-
-def create_pairs_for(handle: str, n: int) -> int:
-    """Open up to n new pairs for handle with other linked members."""
-    u = get_user(handle)
-    if not u or not u["access_token"] or is_locked(u):
-        return 0
-    pool = linked_users(exclude=handle)
-    created = 0
-    now = time.time()
-    for other in pool:
-        if created >= n:
-            break
-        if open_pair_exists(handle, other["handle"]):
-            continue
-        # canonical order: lexicographic so UNIQUE works cleanly
-        a, b = sorted([handle, other["handle"]])
+# --------------------------------------------------------------------------
+# COOKIE PARSING
+# --------------------------------------------------------------------------
+def parse_cookies(raw: str) -> dict:
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    if raw.startswith("{") or raw.startswith("["):
         try:
-            db().execute(
-                """
-                INSERT INTO pairs (a_handle, b_handle, a_done, b_done, status, created_at)
-                VALUES (?, ?, 0, 0, 'pending', ?)
-                """,
-                (a, b, now),
-            )
-            created += 1
-        except sqlite3.IntegrityError:
+            data = json.loads(raw)
+            if isinstance(data, list):
+                out = {}
+                for c in data:
+                    if "name" in c and "value" in c:
+                        out[str(c["name"])] = str(c["value"])
+                return out
+            return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+    out = {}
+    for part in re.split(r"[;\n]", raw):
+        part = part.strip()
+        if not part or "=" not in part:
             continue
-    db().commit()
-    return created
+        k, v = part.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
 
 
-def pairs_for(handle: str):
-    return db().execute(
-        """
-        SELECT * FROM pairs
-        WHERE status = 'pending' AND (a_handle = ? OR b_handle = ?)
-        ORDER BY created_at DESC
-        """,
-        (handle, handle),
-    ).fetchall()
+def cookies_valid_shape(c: dict) -> bool:
+    return bool(c.get("auth_token")) and bool(c.get("ct0"))
 
 
-def completed_for(handle: str, limit: int = 30):
-    return db().execute(
-        """
-        SELECT * FROM pairs
-        WHERE status = 'completed' AND (a_handle = ? OR b_handle = ?)
-        ORDER BY completed_at DESC LIMIT ?
-        """,
-        (handle, handle, limit),
-    ).fetchall()
-
-
-def check_following(source_user, target_screen: str) -> tuple[bool, str]:
-    """
-    Ask X if source follows target (read API).
-    Returns (is_following, detail).
-    """
-    auth = oauth1_for(source_user)
-    if not auth:
-        return False, "not linked"
-    try:
-        r = requests.get(
-            FRIENDSHIP_URL,
-            params={
-                "source_screen_name": source_user["handle"],
-                "target_screen_name": target_screen,
-            },
-            auth=auth,
-            timeout=20,
-        )
-        if r.status_code != 200:
-            return False, f"{r.status_code}: {r.text[:120]}"
-        data = r.json()
-        rel = data.get("relationship") or {}
-        source = rel.get("source") or {}
-        following = bool(source.get("following"))
-        return following, "ok" if following else "not following yet"
-    except Exception as e:
-        return False, str(e)[:120]
-
-
-def mark_side_done(pair_id: int, handle: str) -> str:
-    p = db().execute("SELECT * FROM pairs WHERE id = ?", (pair_id,)).fetchone()
-    if not p or p["status"] != "pending":
-        return "not found"
-    if handle == p["a_handle"]:
-        db().execute("UPDATE pairs SET a_done = 1 WHERE id = ?", (pair_id,))
-        side = "a"
-    elif handle == p["b_handle"]:
-        db().execute("UPDATE pairs SET b_done = 1 WHERE id = ?", (pair_id,))
-        side = "b"
-    else:
-        return "forbidden"
-    db().commit()
-    p = db().execute("SELECT * FROM pairs WHERE id = ?", (pair_id,)).fetchone()
-    if p["a_done"] and p["b_done"]:
-        complete_pair(p)
-        return "mutual"
-    return f"{side}_done"
-
-
-def complete_pair(p):
-    now = time.time()
-    db().execute(
-        "UPDATE pairs SET status = 'completed', completed_at = ? WHERE id = ?",
-        (now, p["id"]),
-    )
-    # each side: +1 given (they followed), +1 received (got FB)
-    for h in (p["a_handle"], p["b_handle"]):
-        db().execute(
-            """
-            UPDATE users
-            SET given = given + 1, received = received + 1, last_seen = ?
-            WHERE handle = ?
-            """,
-            (now, h),
-        )
-    db().commit()
-
-
-def verify_pair_for_user(pair_id: int, handle: str) -> dict:
-    p = db().execute("SELECT * FROM pairs WHERE id = ?", (pair_id,)).fetchone()
-    if not p or p["status"] != "pending":
-        return {"ok": False, "error": "Pair not open"}
-    if handle not in (p["a_handle"], p["b_handle"]):
-        return {"ok": False, "error": "Not your pair"}
-
-    u = get_user(handle)
-    partner = p["b_handle"] if handle == p["a_handle"] else p["a_handle"]
-    following, detail = check_following(u, partner)
-    if not following:
-        return {
-            "ok": False,
-            "error": detail if detail != "ok" else f"X does not show you following @{partner} yet. Use the Follow button, then Verify again.",
-            "partner": partner,
-        }
-
-    result = mark_side_done(pair_id, handle)
-    msg = (
-        f"Mutual complete with @{partner} — both got credit toward reputation."
-        if result == "mutual"
-        else f"Your follow of @{partner} recorded. Waiting for them to follow you back."
-    )
-    return {"ok": True, "result": result, "message": msg, "partner": partner}
-
-
-def user_state(u):
-    expire_stale_pairs()
-    u = apply_reset(get_user(u["handle"]))
-    now = time.time()
-    remain = max(0.0, (u["reset_at"] or 0) - now) if u["reset_at"] else 0.0
-    pending = pairs_for(u["handle"])
-    done = completed_for(u["handle"])
-    ratio = recip_ratio(u)
-    locked = is_locked(u)
-    pool_n = len(linked_users(exclude=u["handle"]))
-
-    tasks = []
-    for p in pending:
-        partner = p["b_handle"] if p["a_handle"] == u["handle"] else p["a_handle"]
-        my_done = p["a_done"] if p["a_handle"] == u["handle"] else p["b_done"]
-        their_done = p["b_done"] if p["a_handle"] == u["handle"] else p["a_done"]
-        left = max(0, MATCH_TTL - (now - p["created_at"]))
-        tasks.append(
-            {
-                "id": p["id"],
-                "partner": partner,
-                "my_done": bool(my_done),
-                "their_done": bool(their_done),
-                "follow_url": f"https://x.com/intent/follow?screen_name={partner}",
-                "expires_in": left,
-                "expires_label": fmt(left),
-            }
-        )
-
-    history = []
-    for p in done:
-        partner = p["b_handle"] if p["a_handle"] == u["handle"] else p["a_handle"]
-        history.append({"partner": partner, "at": p["completed_at"]})
-
-    if locked:
-        msg = (
-            f"Locked from new matches — reciprocity {ratio:.0%} "
-            f"(need ≥ {MIN_RECIP_RATIO:.0%}). Complete pending FBs or wait for better history."
-        )
-    elif pool_n == 0:
-        msg = "You are the only linked member. Invite others to authorize — pairs need 2+ accounts."
-    elif not tasks:
-        msg = "Press Start to open pair matches. Follow on X, then Verify. Credit only when they FB."
-    else:
-        msg = f"{len(tasks)} open pair(s). Follow → Verify. Mutual FB required."
-
+# --------------------------------------------------------------------------
+# X API
+# --------------------------------------------------------------------------
+def x_headers(cookies: dict) -> dict:
     return {
-        "handle": u["handle"],
-        "credits": u["credits"],
-        "remain": remain,
-        "remain_label": fmt(remain) if remain else ("Ready" if u["credits"] > 0 else "00:00"),
-        "ratio": ratio,
-        "ratio_label": f"{ratio:.0%}",
-        "given": int(u["given"] or 0),
-        "received": int(u["received"] or 0),
-        "expired": int(u["expired"] or 0),
-        "locked": locked,
-        "linked": bool(u["access_token"]),
-        "pool": pool_n,
-        "tasks": tasks,
-        "history": history,
-        "message": msg,
-        "hour": HOUR_SECONDS,
-        "stats": stats(),
+        "authorization": f"Bearer {X_BEARER}",
+        "x-csrf-token": cookies.get("ct0", ""),
+        "x-twitter-active-user": "yes",
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": "en",
+        "content-type": "application/x-www-form-urlencoded",
+        "accept": "*/*",
+        "origin": "https://x.com",
+        "referer": "https://x.com/",
+        "user-agent": USER_AGENT,
     }
 
 
-PAGE = r"""
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Flock</title>
-<link rel="preconnect" href="https://fonts.googleapis.com"/>
-<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet"/>
-<style>
-  :root {
-    --bg:#0b1017; --surface:#141c26; --elevated:#1b2531; --fg:#f3ece1;
-    --muted:#8b97a6; --subtle:#6b7684; --primary:#e39a32; --pfg:#1a1208; --ok:#7dba7a; --bad:#d36b5a;
-  }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font-family:Outfit,system-ui,sans-serif; }
-  h1,h2,h3 { font-family:Fraunces,Georgia,serif; font-weight:500; }
-  a { color:inherit; text-decoration:none; }
-  a.link { color:var(--primary); text-decoration:underline; }
-  .wrap { max-width:960px; margin:0 auto; padding:0 16px 80px; }
-  header { position:sticky; top:0; z-index:10; backdrop-filter:blur(10px); background:rgba(11,16,23,.85); border-bottom:1px solid rgba(243,236,225,.08); }
-  header .bar { max-width:960px; margin:0 auto; height:56px; display:flex; align-items:center; justify-content:space-between; padding:0 16px; }
-  .brand { display:flex; gap:8px; align-items:center; font-family:Fraunces,serif; font-size:18px; }
-  .logo { width:28px; height:28px; border-radius:6px; background:var(--elevated); display:grid; place-items:center; }
-  .kicker { font-size:11px; letter-spacing:.18em; text-transform:uppercase; color:var(--primary); font-weight:500; }
-  .muted { color:var(--muted); }
-  .subtle { color:var(--subtle); font-size:12px; }
-  .grid2 { display:grid; gap:20px; margin-top:40px; }
-  @media (min-width:900px) { .grid2 { grid-template-columns:1fr 1fr; } }
-  .card { background:var(--surface); border-radius:16px; padding:24px; box-shadow:0 0 0 1px rgba(243,236,225,.08); }
-  label { display:block; font-size:12px; color:var(--muted); margin-bottom:6px; }
-  input { width:100%; height:44px; border:0; border-radius:10px; background:var(--elevated); color:var(--fg); padding:0 14px; font:inherit; box-shadow:0 0 0 1px rgba(243,236,225,.08); }
-  input:focus { outline:2px solid var(--primary); }
-  .handle { position:relative; }
-  .handle span { position:absolute; left:14px; top:50%; transform:translateY(-50%); color:var(--subtle); }
-  .handle input { padding-left:28px; }
-  button, .btn {
-    font:inherit; cursor:pointer; border:0; border-radius:10px; height:48px; padding:0 18px;
-    background:var(--primary); color:var(--pfg); font-weight:500; display:inline-flex; align-items:center; justify-content:center;
-  }
-  button:disabled { opacity:.45; cursor:not-allowed; }
-  button.ghost, .btn.ghost { background:transparent; color:var(--muted); height:36px; box-shadow:0 0 0 1px rgba(243,236,225,.12); }
-  button.full { width:100%; margin-top:14px; }
-  .pin { font-family:Fraunces,serif; font-size:18px; margin:8px 0 0; word-break:break-all; }
-  .meters { display:grid; gap:12px; margin:28px 0 12px; }
-  @media (min-width:700px) { .meters { grid-template-columns:repeat(4,1fr); } }
-  .meter { background:var(--surface); border-radius:16px; padding:16px; box-shadow:0 0 0 1px rgba(243,236,225,.08); }
-  .meter b { display:block; font-family:Fraunces,serif; font-size:26px; font-weight:500; font-variant-numeric:tabular-nums; }
-  .bar { height:6px; background:var(--surface); border-radius:99px; overflow:hidden; }
-  .bar i { display:block; height:100%; background:var(--primary); width:0%; }
-  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:20px 0; }
-  .task { display:flex; flex-wrap:wrap; gap:12px; align-items:center; justify-content:space-between; padding:14px 16px; border-top:1px solid rgba(243,236,225,.08); }
-  .ok { color:var(--ok); font-size:12px; }
-  .bad { color:var(--bad); font-size:12px; }
-  .how { display:grid; gap:12px; margin-top:24px; }
-  @media (min-width:700px) { .how { grid-template-columns:repeat(3,1fr); } }
-  table { width:100%; border-collapse:collapse; font-size:14px; }
-  td,th { text-align:left; padding:10px 12px; border-top:1px solid rgba(243,236,225,.08); }
-  .err { color:var(--bad); font-size:14px; margin-top:10px; }
-  .msg { color:var(--muted); font-size:14px; margin-top:10px; }
-  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-top:24px; }
-  .log { background:var(--surface); border-radius:16px; box-shadow:0 0 0 1px rgba(243,236,225,.08); overflow:hidden; margin-top:20px; }
-  .log h2 { font-size:14px; margin:0; padding:12px 16px; border-bottom:1px solid rgba(243,236,225,.08); font-family:Outfit,sans-serif; }
-</style>
-</head>
-<body>
-<header>
-  <div class="bar">
-    <a class="brand" href="/"><span class="logo">✦</span> Flock</a>
-    {% if handle %}
-      <div>
-        <span class="muted">@{{ handle }}</span>
-        <form method="post" action="{{ url_for('logout') }}" style="display:inline">
-          <button class="ghost" type="submit">Log out</button>
-        </form>
-      </div>
-    {% endif %}
-  </div>
-</header>
+def _extract_user_id(cookies: dict):
+    twid = cookies.get("twid", "")
+    if twid.startswith("u%3D"):
+        return twid.replace("u%3D", "")
+    if twid.startswith("u="):
+        return twid.replace("u=", "")
+    return None
 
-{% if not handle %}
-<main class="wrap" style="padding-top:40px">
-  <p class="kicker">Reciprocal exchange</p>
-  <h1>Follow real members. Get followed back.</h1>
-  <p class="muted" style="max-width:560px">
-    Authorize with X PIN. Start opens <strong>pair matches</strong>.
-    You follow on X; they must follow you back. Credit and reputation only on <strong>mutual</strong> FB.
-    Free-riders get deprioritized and can be locked out of new matches.
-  </p>
-  <div class="stats">
-    <div class="meter"><span class="subtle">LINKED</span><b>{{ st.total }}</b></div>
-    <div class="meter"><span class="subtle">ACTIVE 24H</span><b>{{ st.active }}</b></div>
-    <div class="meter"><span class="subtle">NEW 24H</span><b>{{ st.day }}</b></div>
-  </div>
-  <div class="grid2">
-    <div class="card">
-      <p class="subtle">STEP 1</p>
-      <h2>Get PIN on X</h2>
-      <form method="post" action="{{ url_for('mint') }}">
-        <label for="uh">Your X username</label>
-        <div class="handle"><span>@</span>
-          <input id="uh" name="handle" value="{{ form_handle }}" placeholder="yourhandle" required/>
-        </div>
-        <button class="full" type="submit">Get Pin Code On Twitter</button>
-      </form>
-      {% if auth_url %}
-        <div class="card" style="background:var(--elevated);margin-top:16px;padding:16px">
-          <p class="subtle">Open, Authorize app, copy PIN:</p>
-          <p class="pin"><a class="link" href="{{ auth_url }}" target="_blank" rel="noopener">{{ auth_url }}</a></p>
-        </div>
-      {% endif %}
-    </div>
-    <div class="card">
-      <p class="subtle">STEP 2</p>
-      <h2>Enter PIN</h2>
-      <form method="post" action="{{ url_for('login') }}">
-        <input type="hidden" name="handle" value="{{ form_handle }}"/>
-        <label for="pin">PIN from X</label>
-        <input id="pin" name="pin" inputmode="numeric" maxlength="7" placeholder="7 digits" required/>
-        <button class="full" type="submit">Login</button>
-      </form>
-      {% if error %}<p class="err">{{ error }}</p>{% endif %}
-      {% if info %}<p class="msg">{{ info }}</p>{% endif %}
-    </div>
-  </div>
-  <h2 style="margin-top:56px">Rules</h2>
-  <div class="how">
-    <div class="card"><p class="kicker">01</p><h3>Pairs only</h3><p class="muted">Start matches you with other linked members — not random bots.</p></div>
-    <div class="card"><p class="kicker">02</p><h3>Mutual FB</h3><p class="muted">You follow on X; they must FB. No mutual → no reputation credit.</p></div>
-    <div class="card"><p class="kicker">03</p><h3>No free rides</h3><p class="muted">Low reciprocity buries you in the pool and can lock Start.</p></div>
-  </div>
-  {{ member_table|safe }}
-</main>
-{% else %}
-<main class="wrap" style="padding-top:32px">
-  <p class="kicker">Dashboard</p>
-  <h1>Pair exchange</h1>
-  <p class="muted">Pool <strong id="pool">{{ state.pool }}</strong> · reciprocity <strong id="ratio">{{ state.ratio_label }}</strong></p>
-  <div class="meters">
-    <div class="meter"><span class="subtle">CREDITS</span><b id="credits">{{ state.credits }}</b><span class="subtle">new pairs / hour</span></div>
-    <div class="meter"><span class="subtle">TIMER</span><b id="remain">{{ state.remain_label }}</b><span class="subtle">until refill</span></div>
-    <div class="meter"><span class="subtle">GIVEN / GOT</span><b id="gr">{{ state.given }}/{{ state.received }}</b><span class="subtle">mutual completes</span></div>
-    <div class="meter"><span class="subtle">EXPIRED</span><b id="exp">{{ state.expired }}</b><span class="subtle">missed FBs</span></div>
-  </div>
-  <div class="bar"><i id="bar"></i></div>
-  <div class="row">
-    <button id="start" type="button">Start</button>
-    <p class="muted" id="hint"></p>
-  </div>
-  <p class="msg" id="msg">{{ state.message }}</p>
-  <p class="err" id="err" style="display:none"></p>
 
-  <div class="log">
-    <h2>Open pairs — follow on X, then Verify</h2>
-    <div id="tasks"></div>
-  </div>
-  <div class="log">
-    <h2>Completed mutuals</h2>
-    <div id="history"></div>
-  </div>
-  {{ member_table|safe }}
-</main>
-<script>
-const HOUR = {{ hour }};
-function esc(s){ return String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function render(s){
-  document.getElementById('credits').textContent = s.credits;
-  document.getElementById('remain').textContent = s.remain_label;
-  document.getElementById('gr').textContent = s.given + '/' + s.received;
-  document.getElementById('exp').textContent = s.expired;
-  document.getElementById('ratio').textContent = s.ratio_label;
-  document.getElementById('pool').textContent = s.pool;
-  document.getElementById('msg').textContent = s.message || '';
-  document.getElementById('bar').style.width = (s.remain > 0 ? Math.min(100, s.remain / HOUR * 100) : 0) + '%';
-  const can = s.linked && !s.locked && s.pool > 0 && s.credits > 0;
-  document.getElementById('start').disabled = !can;
-  document.getElementById('hint').textContent = s.locked
-    ? 'Improve reciprocity (complete FBs) to unlock Start.'
-    : (s.pool <= 0 ? 'Need other linked members.'
-    : (s.credits <= 0 ? 'Wait for timer to refill pair credits.'
-    : 'Opens up to {{ batch }} new pairs (1 credit each).'));
+def x_verify(cookies: dict):
+    """Return (ok, x_username, x_user_id, message)."""
+    user_id = _extract_user_id(cookies)
+    if not user_id:
+        return False, None, None, "twid cookie missing or malformed"
 
-  const tasks = document.getElementById('tasks');
-  if (!s.tasks.length) {
-    tasks.innerHTML = '<div class="task muted">No open pairs. Press Start.</div>';
-  } else {
-    tasks.innerHTML = s.tasks.map(t => `
-      <div class="task">
-        <div>
-          <strong>@${esc(t.partner)}</strong>
-          <div class="subtle">
-            You: ${t.my_done ? '✓ followed' : 'need follow'} ·
-            Them: ${t.their_done ? '✓ FB' : 'waiting FB'} ·
-            expires ${esc(t.expires_label)}
-          </div>
-        </div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <a class="btn ghost" href="${esc(t.follow_url)}" target="_blank" rel="noopener">Follow on X</a>
-          <button type="button" data-id="${t.id}" class="verify" ${t.my_done ? 'disabled' : ''}>Verify</button>
-        </div>
-      </div>`).join('');
-    tasks.querySelectorAll('.verify').forEach(btn => {
-      btn.onclick = async () => {
-        document.getElementById('err').style.display = 'none';
-        const r = await fetch('/api/verify', {
-          method:'POST', headers:{'Content-Type':'application/json'},
-          body: JSON.stringify({ pair_id: Number(btn.dataset.id) })
-        });
-        const j = await r.json();
-        if (!j.ok) {
-          document.getElementById('err').style.display = 'block';
-          document.getElementById('err').textContent = j.error || 'Verify failed';
-        }
-        pull();
-      };
-    });
-  }
-  const hist = document.getElementById('history');
-  hist.innerHTML = s.history.length
-    ? s.history.map(h => `<div class="task"><span>@${esc(h.partner)}</span><span class="ok">Mutual</span></div>`).join('')
-    : '<div class="task muted">No mutuals yet.</div>';
+    url = f"https://x.com/i/api/graphql/{X_USER_BY_REST_ID_QUERY_ID}/UserByRestId"
+
+    variables = {"userId": user_id, "withSafetyModeUserFields": True}
+    features = {
+        "hidden_profile_subscriptions_enabled": True,
+        "rweb_tipjar_consumption_enabled": True,
+        "responsive_web_graphql_exclude_directive_enabled": True,
+        "verified_phone_label_enabled": False,
+        "subscriptions_verification_info_is_identity_verified_enabled": True,
+        "subscriptions_verification_info_verified_since_enabled": True,
+        "highlights_tweets_tab_ui_enabled": True,
+        "responsive_web_twitter_article_notes_tab_enabled": True,
+        "subscriptions_feature_can_gift_premium": True,
+        "creator_subscriptions_tweet_preview_api_enabled": True,
+        "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+        "responsive_web_graphql_timeline_navigation_enabled": True,
+    }
+    params = {
+        "variables": json.dumps(variables, separators=(",", ":")),
+        "features": json.dumps(features, separators=(",", ":")),
+    }
+
+    try:
+        r = requests.get(url, headers=x_headers(cookies),
+                         cookies=cookies, params=params, timeout=20)
+    except Exception as e:
+        return False, None, None, f"Network error: {e}"
+
+    if r.status_code == 200:
+        try:
+            data = r.json()
+            result = data["data"]["user"]["result"]
+            if result.get("__typename") != "User":
+                return False, None, None, "User not found (suspended/deleted)"
+            screen_name = (
+                (result.get("core") or {}).get("screen_name")
+                or (result.get("legacy") or {}).get("screen_name")
+            )
+            if not screen_name:
+                return False, None, None, "Could not parse screen_name"
+            return True, screen_name, user_id, "ok"
+        except (KeyError, TypeError):
+            return False, None, None, "Bad response shape from X GraphQL"
+    if r.status_code in (401, 403):
+        return False, None, None, "Cookies rejected by X (expired/invalid)."
+    if r.status_code == 404:
+        return False, None, None, (
+            "GraphQL queryId rotated — update X_USER_BY_REST_ID_QUERY_ID.")
+    return False, None, None, f"HTTP {r.status_code}: {r.text[:200]}"
+
+
+def x_follow(cookies: dict, target: str):
+    """
+    target: numeric user id or @screen_name.
+    Returns (status, msg): ok | skipped | err | ratelimit | deadauth
+    """
+    target = target.strip().lstrip("@")
+    if not target:
+        return "err", "empty target"
+    payload = {"user_id": target} if target.isdigit() else {"screen_name": target}
+
+    try:
+        r = requests.post(
+            "https://x.com/i/api/1.1/friendships/create.json",
+            headers=x_headers(cookies), cookies=cookies,
+            data=payload, timeout=25,
+        )
+    except Exception as e:
+        return "err", f"network: {e}"
+
+    if r.status_code == 200:
+        return "ok", "followed"
+    if r.status_code == 429:
+        return "ratelimit", "rate limited (429)"
+
+    if r.status_code in (401, 403):
+        try:
+            codes = {e.get("code") for e in r.json().get("errors", [])}
+        except Exception:
+            codes = set()
+        if 160 in codes:
+            return "skipped", "already following"
+        if 162 in codes:
+            return "skipped", "blocked by target"
+        if 32 in codes or 89 in codes:
+            return "deadauth", "cookies invalidated"
+        return "err", f"HTTP {r.status_code}"
+
+    if r.status_code == 404:
+        return "err", "follow endpoint 404 (needs GraphQL migration)"
+
+    return "err", f"HTTP {r.status_code}: {r.text[:200]}"
+
+
+# --------------------------------------------------------------------------
+# POOL HELPERS
+# --------------------------------------------------------------------------
+def pool_size(exclude_uid=None):
+    c = db()
+    if exclude_uid:
+        n = c.execute("SELECT COUNT(*) FROM users WHERE id != ?",
+                      (exclude_uid,)).fetchone()[0]
+    else:
+        n = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    c.close()
+    return n
+
+
+def followers_received_total(recipient_id):
+    c = db()
+    n = c.execute(
+        "SELECT COUNT(*) FROM pool_follows "
+        "WHERE recipient_user_id=? AND status IN ('ok','skipped')",
+        (recipient_id,)).fetchone()[0]
+    c.close()
+    return n
+
+
+def followers_received_hour(recipient_id):
+    hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
+    c = db()
+    n = c.execute(
+        "SELECT COUNT(*) FROM pool_follows "
+        "WHERE recipient_user_id=? AND status='ok' AND updated_at>?",
+        (recipient_id, hour_ago)).fetchone()[0]
+    c.close()
+    return n
+
+
+def follows_donated_total(donor_id):
+    c = db()
+    n = c.execute(
+        "SELECT COUNT(*) FROM pool_follows WHERE donor_user_id=? AND status='ok'",
+        (donor_id,)).fetchone()[0]
+    c.close()
+    return n
+
+
+def waiting_donors_count(recipient_id):
+    c = db()
+    n = c.execute(
+        """SELECT COUNT(*) FROM users u
+           WHERE u.id != ?
+             AND u.id NOT IN (
+                 SELECT donor_user_id FROM pool_follows
+                 WHERE recipient_user_id=? AND status IN ('ok','skipped','donor_dead')
+             )""",
+        (recipient_id, recipient_id)).fetchone()[0]
+    c.close()
+    return n
+
+
+def last_follow_ts_for_recipient(recipient_id):
+    c = db()
+    row = c.execute(
+        "SELECT MAX(updated_at) AS t FROM pool_follows "
+        "WHERE recipient_user_id=? AND status='ok'",
+        (recipient_id,)).fetchone()
+    c.close()
+    if not row or not row["t"]:
+        return None
+    try:
+        return datetime.fromisoformat(row["t"])
+    except Exception:
+        return None
+
+
+def get_next_donor(recipient_id):
+    """Pick a pool member who hasn't followed recipient yet, isn't at their
+    own hourly cap, isn't in cooldown, and has done the least work recently."""
+    hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
+    now = now_iso()
+    c = db()
+    row = c.execute(
+        """SELECT u.* FROM users u
+           WHERE u.id != ?
+             AND (u.cooldown_until IS NULL OR u.cooldown_until < ?)
+             AND u.id NOT IN (
+                 SELECT donor_user_id FROM pool_follows
+                 WHERE recipient_user_id=?
+                   AND status IN ('ok','skipped','donor_dead')
+             )
+             AND (
+                 SELECT COUNT(*) FROM pool_follows
+                 WHERE donor_user_id=u.id
+                   AND status='ok'
+                   AND updated_at>?
+             ) < ?
+           ORDER BY COALESCE(
+               (SELECT MAX(updated_at) FROM pool_follows
+                WHERE donor_user_id=u.id),
+               '1970-01-01'
+           ) ASC
+           LIMIT 1""",
+        (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR),
+    ).fetchone()
+    c.close()
+    return row
+
+
+def record_pool_follow(donor_id, recipient_id, status, err=None):
+    c = db()
+    try:
+        c.execute(
+            """INSERT INTO pool_follows
+                 (donor_user_id, recipient_user_id, status, err, updated_at)
+               VALUES (?,?,?,?,?)
+               ON CONFLICT(donor_user_id, recipient_user_id) DO UPDATE SET
+                 status=excluded.status,
+                 err=excluded.err,
+                 updated_at=excluded.updated_at""",
+            (donor_id, recipient_id, status, err, now_iso()))
+        c.commit()
+    except Exception as e:
+        print("[record_pool_follow]", e)
+    finally:
+        c.close()
+
+
+def set_donor_cooldown(donor_id, seconds, err=None):
+    until = (datetime.utcnow() + timedelta(seconds=seconds)).isoformat()
+    c = db()
+    if err:
+        c.execute("UPDATE users SET cooldown_until=?, last_error=? WHERE id=?",
+                  (until, err, donor_id))
+    else:
+        c.execute("UPDATE users SET cooldown_until=? WHERE id=?",
+                  (until, donor_id))
+    c.commit()
+    c.close()
+
+
+def recent_followers_for(recipient_id, limit=12):
+    c = db()
+    rows = c.execute(
+        """SELECT pf.updated_at, u.x_username
+           FROM pool_follows pf
+           JOIN users u ON u.id = pf.donor_user_id
+           WHERE pf.recipient_user_id=?
+             AND pf.status IN ('ok','skipped')
+           ORDER BY pf.updated_at DESC
+           LIMIT ?""",
+        (recipient_id, limit)).fetchall()
+    c.close()
+    return rows
+
+
+# --------------------------------------------------------------------------
+# BACKGROUND WORKER
+# --------------------------------------------------------------------------
+worker_lock = threading.Lock()
+
+
+def process_recipient(recipient):
+    rid = recipient["id"]
+    target = (recipient["x_user_id"] or "").strip() or \
+             (recipient["x_username"] or "").strip()
+    if not target:
+        return
+
+    if followers_received_hour(rid) >= FOLLOWS_PER_HOUR:
+        return
+
+    last = last_follow_ts_for_recipient(rid)
+    if last and (datetime.utcnow() - last).total_seconds() < MIN_GAP_SECONDS:
+        return
+
+    donor = get_next_donor(rid)
+    if not donor:
+        return
+
+    try:
+        cookies = json.loads(FERNET.decrypt(donor["cookies_enc"]).decode())
+    except Exception:
+        record_pool_follow(donor["id"], rid, "donor_dead", "cookie decrypt failed")
+        return
+
+    status, msg = x_follow(cookies, target)
+
+    if status == "ratelimit":
+        set_donor_cooldown(donor["id"], COOLDOWN_ON_429, msg)
+        return
+
+    if status == "deadauth":
+        record_pool_follow(donor["id"], rid, "donor_dead", msg)
+        set_donor_cooldown(donor["id"], 86400 * 365,
+                           "Cookies expired — please update in settings")
+        return
+
+    record_pool_follow(donor["id"], rid, status,
+                       None if status in ("ok", "skipped") else msg)
+
+
+def worker_loop():
+    while True:
+        try:
+            with worker_lock:
+                c = db()
+                recipients = c.execute("SELECT * FROM users WHERE running=1").fetchall()
+                c.close()
+                for r in recipients:
+                    try:
+                        process_recipient(r)
+                    except Exception as e:
+                        print("[worker] recipient error:", e)
+        except Exception as e:
+            print("[worker] loop error:", e)
+        time.sleep(5)
+
+
+threading.Thread(target=worker_loop, daemon=True).start()
+
+
+# --------------------------------------------------------------------------
+# STYLING (deep obsidian black + electric purple glass)
+# --------------------------------------------------------------------------
+CSS = r"""
+:root{
+  --bg:#030106;
+  --surface:#090512;
+  --purple:#9333ea;
+  --purple-bright:#a855f7;
+  --purple-deep:#581c87;
+  --purple-soft:#e9d5ff;
+  --glass:rgba(14,8,26,0.72);
+  --glass-elev:rgba(20,11,38,0.82);
+  --glass-brd:rgba(168,85,247,0.18);
+  --glass-brd-hi:rgba(192,132,252,0.34);
+  --txt:#f3efff;
+  --muted:#988bb8;
+  --dim:#63587d;
 }
-async function pull(){ render(await (await fetch('/api/state')).json()); }
-document.getElementById('start').onclick = async () => {
-  document.getElementById('err').style.display = 'none';
-  const r = await fetch('/api/start', { method:'POST' });
-  const j = await r.json();
-  if (j.error) {
-    document.getElementById('err').style.display = 'block';
-    document.getElementById('err').textContent = j.error;
-  }
-  pull();
-};
-setInterval(pull, 5000);
-pull();
-</script>
-{% endif %}
-</body>
-</html>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{
+  margin:0;
+  font-family:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif;
+  background:var(--bg);
+  color:var(--txt);
+  overflow-x:hidden;
+  min-height:100vh;
+  -webkit-font-smoothing:antialiased;
+}
+.bg{
+  position:fixed;inset:0;z-index:-2;overflow:hidden;
+  background:
+    radial-gradient(1100px 750px at 12% -12%, rgba(88,28,135,0.42) 0%, transparent 62%),
+    radial-gradient(950px 700px at 92% 108%, rgba(126,34,206,0.28) 0%, transparent 62%),
+    radial-gradient(700px 500px at 50% 45%, rgba(59,7,100,0.22) 0%, transparent 65%),
+    #030106;
+}
+.blob{
+  position:absolute;border-radius:50%;filter:blur(120px);opacity:.34;
+  animation:drift 24s ease-in-out infinite;will-change:transform;
+}
+.b1{width:580px;height:580px;background:#581c87;top:-20%;left:-14%}
+.b2{width:500px;height:500px;background:#7e22ce;bottom:-24%;right:-12%;animation-delay:-8s}
+.b3{width:400px;height:400px;background:#3b0764;top:42%;left:48%;animation-delay:-15s}
+@keyframes drift{
+  0%,100%{transform:translate3d(0,0,0) scale(1)}
+  33%{transform:translate3d(42px,-36px,0) scale(1.08)}
+  66%{transform:translate3d(-34px,28px,0) scale(.95)}
+}
+.grain{
+  position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.04;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='0.85'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.glass{
+  background:var(--glass);
+  border:1px solid var(--glass-brd);
+  backdrop-filter:blur(28px) saturate(165%);
+  -webkit-backdrop-filter:blur(28px) saturate(165%);
+  border-radius:22px;
+  box-shadow:0 24px 64px rgba(0,0,0,.72), inset 0 1px 0 rgba(216,180,254,.08);
+  position:relative;overflow:hidden;
+}
+.glass::before{
+  content:'';position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+  background:linear-gradient(135deg,rgba(147,51,234,.12),transparent 42%,transparent 62%,rgba(88,28,135,.12));
+}
+.wrap{max-width:1120px;margin:0 auto;padding:24px 20px 76px}
+h1,h2,h3{margin:0;letter-spacing:-.025em;font-weight:700}
+
+/* Navbar */
+.nav{
+  display:flex;justify-content:space-between;align-items:center;gap:14px;
+  padding:14px 20px;margin-bottom:24px;border-radius:18px;
+  background:rgba(9,5,18,0.84);border:1px solid rgba(168,85,247,0.16);
+  backdrop-filter:blur(24px);flex-wrap:wrap;
+}
+.brand-lockup{display:flex;align-items:center;gap:11px;text-decoration:none}
+.brand-mark{
+  width:34px;height:34px;border-radius:11px;
+  background:linear-gradient(135deg,#9333ea,#3b0764);
+  border:1px solid rgba(216,180,254,.28);
+  display:grid;place-items:center;font-weight:800;font-size:.95rem;color:#fff;
+  box-shadow:0 0 24px -4px rgba(147,51,234,.75);
+}
+.brand{
+  font-size:1.25rem;font-weight:800;letter-spacing:-.035em;
+  background:linear-gradient(125deg,#ffffff,#e9d5ff 55%,#a855f7);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.nav-links{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.nav-a{
+  padding:8px 14px;border-radius:11px;font-size:.84rem;font-weight:600;
+  color:var(--muted);text-decoration:none;transition:.2s;border:1px solid transparent;
+}
+.nav-a:hover{color:#fff;background:rgba(147,51,234,.12);border-color:rgba(168,85,247,.2)}
+.nav-a.active{
+  color:#fff;background:rgba(147,51,234,.22);
+  border-color:rgba(192,132,252,.32);
+  box-shadow:0 4px 18px -6px rgba(147,51,234,.8);
+}
+
+.sub{color:var(--muted);font-size:.85rem;margin-top:4px;line-height:1.5}
+label{
+  display:block;font-size:.72rem;text-transform:uppercase;letter-spacing:.09em;
+  color:var(--muted);margin:16px 0 7px;font-weight:650;
+}
+input,textarea,select{
+  width:100%;padding:13px 15px;border-radius:14px;font-size:.92rem;
+  background:rgba(5,2,11,0.78);color:var(--txt);
+  border:1px solid rgba(168,85,247,.18);
+  outline:none;transition:.22s;font-family:inherit;
+}
+input:focus,textarea:focus,select:focus{
+  border-color:rgba(192,132,252,.65);
+  box-shadow:0 0 0 4px rgba(147,51,234,.18);
+  background:rgba(11,5,24,0.92);
+}
+textarea{
+  min-height:108px;resize:vertical;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:.81rem;line-height:1.55;
+}
+::placeholder{color:var(--dim)}
+
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:11px 20px;border-radius:13px;border:1px solid rgba(168,85,247,.22);
+  font-size:.88rem;font-weight:650;cursor:pointer;font-family:inherit;
+  background:rgba(20,10,38,0.78);color:var(--txt);
+  transition:transform .16s ease,box-shadow .22s,background .22s,border-color .22s;
+  text-decoration:none;
+}
+.btn:hover{transform:translateY(-1.5px);background:rgba(147,51,234,.18);border-color:rgba(192,132,252,.4)}
+.btn:active{transform:translateY(0) scale(.985)}
+.btn-primary{
+  background:linear-gradient(135deg,#9333ea,#581c87);
+  border-color:rgba(216,180,254,.32);
+  box-shadow:0 10px 28px -8px rgba(147,51,234,.8);
+  color:#fff;
+}
+.btn-primary:hover{box-shadow:0 14px 36px -6px rgba(168,85,247,.95);background:linear-gradient(135deg,#a855f7,#6b21a8)}
+.btn-danger{
+  background:linear-gradient(135deg,#dc2626,#7f1d1d);
+  border-color:rgba(252,165,165,.28);
+  box-shadow:0 10px 26px -8px rgba(220,38,38,.55);
+  color:#fff;
+}
+.btn-ghost{background:rgba(10,5,20,0.55);border-color:rgba(168,85,247,.16)}
+.btn-sm{padding:8px 13px;font-size:.8rem;border-radius:10px}
+.btn-block{width:100%}
+.btn:disabled{opacity:.42;cursor:not-allowed;transform:none!important;box-shadow:none}
+
+.row{display:flex;gap:12px;flex-wrap:wrap}
+.grid-2{display:grid;grid-template-columns:repeat(2,1fr);gap:16px}
+.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:820px){.grid-2,.grid-3{grid-template-columns:1fr}}
+
+.stat{padding:20px 22px}
+.stat .k{font-size:.69rem;text-transform:uppercase;letter-spacing:.11em;color:var(--muted);font-weight:700}
+.stat .v{
+  font-size:1.85rem;font-weight:800;margin-top:8px;letter-spacing:-.03em;
+  background:linear-gradient(120deg,#fff,#d8b4fe);-webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.stat .v small{font-size:.85rem;font-weight:600;color:var(--muted);-webkit-text-fill-color:var(--muted)}
+
+.bar{height:8px;border-radius:99px;background:rgba(255,255,255,.06);overflow:hidden;margin-top:14px}
+.bar > i{
+  display:block;height:100%;width:0%;border-radius:99px;
+  background:linear-gradient(90deg,#581c87,#9333ea,#d8b4fe);
+  transition:width .7s cubic-bezier(.2,.8,.2,1);box-shadow:0 0 18px rgba(147,51,234,.75);
+}
+
+.tlist{max-height:340px;overflow-y:auto;margin-top:6px;padding-right:6px}
+.tlist::-webkit-scrollbar{width:6px}
+.tlist::-webkit-scrollbar-thumb{background:rgba(147,51,234,.45);border-radius:99px}
+.trow{
+  display:flex;justify-content:space-between;align-items:center;gap:10px;
+  padding:11px 14px;border-radius:12px;margin-bottom:7px;
+  background:rgba(7,3,15,0.68);border:1px solid rgba(168,85,247,.1);
+  font-size:.85rem;
+}
+.trow .nm{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.trow .when{color:var(--muted);font-size:.74rem;white-space:nowrap}
+
+.pill{
+  font-size:.65rem;padding:4px 10px;border-radius:99px;font-weight:700;
+  text-transform:uppercase;letter-spacing:.07em;white-space:nowrap;
+}
+.p-live{background:rgba(52,211,153,.14);color:#6ee7b7;border:1px solid rgba(52,211,153,.28)}
+.p-idle{background:rgba(168,85,247,.12);color:#c4b5fd;border:1px solid rgba(168,85,247,.22)}
+.p-warn{background:rgba(251,191,36,.14);color:#fcd34d;border:1px solid rgba(251,191,36,.28)}
+.p-err{background:rgba(239,68,68,.16);color:#fca5a5;border:1px solid rgba(239,68,68,.3)}
+
+.flash{
+  padding:13px 16px;border-radius:14px;margin-bottom:16px;font-size:.86rem;
+  background:rgba(127,29,29,.25);border:1px solid rgba(248,113,113,.35);color:#fecaca;
+}
+.flash.ok{
+  background:rgba(6,78,59,.28);border:1px solid rgba(52,211,153,.35);color:#a7f3d0;
+}
+
+.who{display:flex;align-items:center;gap:12px}
+.avatar{
+  width:42px;height:42px;border-radius:13px;
+  background:linear-gradient(135deg,#9333ea,#3b0764);
+  display:grid;place-items:center;font-weight:800;font-size:.98rem;color:#fff;
+  border:1px solid rgba(216,180,254,.28);
+  box-shadow:0 8px 22px -6px rgba(147,51,234,.8);
+}
+
+/* Cookie Guide Steps */
+.guide-card{padding:24px;margin-bottom:18px}
+.steps{display:grid;gap:12px;margin-top:16px}
+.step{
+  display:flex;gap:14px;align-items:flex-start;
+  padding:15px 16px;border-radius:15px;
+  background:rgba(6,3,13,0.75);border:1px solid rgba(168,85,247,.15);
+}
+.step-num{
+  flex:0 0 28px;height:28px;border-radius:9px;
+  background:linear-gradient(135deg,#9333ea,#581c87);
+  color:#fff;font-weight:800;font-size:.8rem;
+  display:grid;place-items:center;margin-top:1px;
+  box-shadow:0 0 16px -4px rgba(147,51,234,.8);
+}
+.step-body{flex:1;min-width:0}
+.step-title{font-weight:700;font-size:.92rem;color:#fff}
+.step-desc{color:var(--muted);font-size:.83rem;margin-top:3px;line-height:1.5}
+.step-link{
+  display:inline-flex;align-items:center;gap:6px;margin-top:8px;margin-right:8px;
+  font-size:.8rem;font-weight:650;color:#d8b4fe;text-decoration:none;
+  padding:6px 12px;border-radius:9px;
+  background:rgba(147,51,234,.16);border:1px solid rgba(192,132,252,.28);
+  word-break:break-all;transition:.2s;
+}
+.step-link:hover{background:rgba(147,51,234,.28);color:#fff}
+
+.auth{max-width:500px;margin:24px auto 0;padding:32px 30px}
+.tabs{
+  display:flex;gap:6px;background:rgba(5,2,11,0.78);
+  padding:5px;border-radius:13px;margin-bottom:8px;
+  border:1px solid rgba(168,85,247,.14);
+}
+.tabs button{
+  flex:1;padding:10px;border:0;border-radius:9px;background:transparent;
+  color:var(--muted);font-weight:650;font-size:.86rem;cursor:pointer;font-family:inherit;transition:.2s;
+}
+.tabs button.active{
+  background:linear-gradient(135deg,rgba(147,51,234,.42),rgba(88,28,135,.55));
+  color:#fff;border:1px solid rgba(216,180,254,.22);
+  box-shadow:0 4px 16px -4px rgba(147,51,234,.75);
+}
+.hint{font-size:.76rem;color:var(--muted);line-height:1.6;margin-top:8px}
+.hint code{
+  background:rgba(147,51,234,.18);padding:2px 6px;border-radius:5px;
+  color:#e9d5ff;font-size:.73rem;border:1px solid rgba(168,85,247,.2);
+}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;margin-right:7px}
+.dot.live{background:#34d399;box-shadow:0 0 0 0 rgba(52,211,153,.7);animation:pulse 1.8s infinite}
+.dot.idle{background:var(--dim)}
+@keyframes pulse{
+  0%{box-shadow:0 0 0 0 rgba(52,211,153,.65)}
+  70%{box-shadow:0 0 0 11px rgba(52,211,153,0)}
+  100%{box-shadow:0 0 0 0 rgba(52,211,153,0)}
+}
+table{width:100%;border-collapse:collapse;font-size:.84rem}
+th{
+  text-align:left;font-size:.68rem;text-transform:uppercase;letter-spacing:.09em;
+  color:var(--muted);padding:10px 12px;border-bottom:1px solid rgba(168,85,247,.16);
+}
+td{padding:11px 12px;border-bottom:1px solid rgba(168,85,247,.08);color:var(--txt)}
+tr:last-child td{border-bottom:0}
 """
 
 
-def member_table_html(exclude: str | None = None) -> str:
-    pool = linked_users(exclude=exclude)
-    if not pool:
-        body = "<tr><td colspan='3' class='muted'>No other linked members yet.</td></tr>"
-    else:
-        body = "".join(
-            f"<tr><td>@{r['handle']}</td>"
-            f"<td class='muted'>{(r['bio'] or '—')[:60]}</td>"
-            f"<td class='ok'>{recip_ratio(r):.0%} recip</td></tr>"
-            for r in pool[:40]
-        )
-    return (
-        "<h2 style='margin-top:56px'>Members (by reciprocity)</h2>"
-        "<div class='card' style='padding:0;overflow:auto'>"
-        "<table><thead><tr><th>User</th><th>Bio</th><th>Score</th></tr></thead>"
-        f"<tbody>{body}</tbody></table></div>"
-        "<p class='subtle' style='margin-top:24px;max-width:640px'>"
-        "Pairs only. Mutual follow-back required. "
-        f"Pending expires in {MATCH_TTL // 3600}h. "
-        f"Start uses up to {START_BATCH} credits per click.</p>"
-    )
-
-
-@app.get("/")
-def home():
-    expire_stale_pairs()
-    if session.get("handle"):
-        u = get_user(session["handle"])
-        if u:
-            u = apply_reset(u)
-            return render_template_string(
-                PAGE,
-                handle=u["handle"],
-                state=user_state(u),
-                max_credits=MAX_CREDITS,
-                hour=HOUR_SECONDS,
-                batch=START_BATCH,
-                member_table=member_table_html(u["handle"]),
-                form_handle="",
-                auth_url=None,
-                error=None,
-                info=None,
-                st=stats(),
-            )
-        session.clear()
+def render(body: str, title: str = "flockone"):
     return render_template_string(
-        PAGE,
-        handle=None,
-        form_handle=session.get("pending_handle", ""),
-        auth_url=session.get("auth_url"),
-        error=request.args.get("error"),
-        info=request.args.get("info"),
-        member_table=member_table_html(),
-        max_credits=MAX_CREDITS,
-        hour=HOUR_SECONDS,
-        batch=START_BATCH,
-        state=None,
-        st=stats(),
+        f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>{CSS}</style>
+</head><body>
+<div class="bg"><div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div></div>
+<div class="grain"></div>
+{body}
+</body></html>"""
     )
 
 
-@app.post("/mint")
-def mint():
-    handle = sanitize(request.form.get("handle", ""))
-    if len(handle) < 2:
-        return redirect(url_for("home", error="Enter your X username."))
+# --------------------------------------------------------------------------
+# REUSABLE HTML FRAGMENTS
+# --------------------------------------------------------------------------
+NAV_PUBLIC = """
+<nav class="nav">
+  <a class="brand-lockup" href="/login">
+    <div class="brand-mark">F</div>
+    <div>
+      <div class="brand">flockone</div>
+    </div>
+  </a>
+  <div class="nav-links">
+    <a class="nav-a {{ 'active' if page == 'auth' else '' }}" href="/login">Sign in / Create</a>
+    <a class="nav-a {{ 'active' if page == 'guide' else '' }}" href="/guide">Cookie Guide</a>
+  </div>
+</nav>
+"""
 
-    oauth = OAuth1Session(
-        TWITTER_API_KEY,
-        client_secret=TWITTER_API_SECRET,
-        callback_uri="oob",
+NAV_APP = """
+<nav class="nav">
+  <a class="brand-lockup" href="/dashboard">
+    <div class="brand-mark">F</div>
+    <div>
+      <div class="brand">flockone</div>
+    </div>
+  </a>
+  <div class="nav-links">
+    <a class="nav-a {{ 'active' if page == 'dashboard' else '' }}" href="/dashboard">Dashboard</a>
+    <a class="nav-a {{ 'active' if page == 'pool' else '' }}" href="/pool">Pool &amp; Activity</a>
+    <a class="nav-a {{ 'active' if page == 'guide' else '' }}" href="/guide">Cookie Guide</a>
+    <a class="nav-a" href="/logout">Sign out</a>
+  </div>
+</nav>
+"""
+
+NAV_DYNAMIC = """
+{% if logged_in %}
+""" + NAV_APP + """
+{% else %}
+""" + NAV_PUBLIC + """
+{% endif %}
+"""
+
+COOKIE_GUIDE_BLOCK = """
+<div class="glass guide-card">
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <div>
+      <h3 style="font-size:1.05rem">How to get your X cookies</h3>
+      <div class="sub">Mises Browser supports downloading and opening extensions on mobile — follow these steps to export your cookies for flockone.</div>
+    </div>
+    <span class="pill p-idle">Setup Guide</span>
+  </div>
+
+  <div class="steps">
+    <div class="step">
+      <div class="step-num">1</div>
+      <div class="step-body">
+        <div class="step-title">Download Mises Browser</div>
+        <div class="step-desc">Install Mises Browser — it supports downloading and opening browser extensions.</div>
+        <a class="step-link" href="{{ mises_play_url }}" target="_blank" rel="noopener noreferrer">
+          Google Play Store ({{ mises_play_url }})
+        </a>
+        <a class="step-link" href="{{ mises_appstore_url }}" target="_blank" rel="noopener noreferrer">
+          App Store ({{ mises_appstore_url }})
+        </a>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-num">2</div>
+      <div class="step-body">
+        <div class="step-title">Download &amp; open the Cookies Getter extension in Mises Browser</div>
+        <div class="step-desc">Open this extension page inside Mises Browser and add/open the extension:</div>
+        <a class="step-link" href="{{ ext_url }}" target="_blank" rel="noopener noreferrer">
+          Cookies Getter Extension ({{ ext_url }})
+        </a>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-num">3</div>
+      <div class="step-body">
+        <div class="step-title">Log in to X and export your cookies</div>
+        <div class="step-desc">
+          Log in to X in Mises Browser, then open the Cookies Getter extension to export your cookies and paste them into flockone.
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+
+
+# --------------------------------------------------------------------------
+# PAGES
+# --------------------------------------------------------------------------
+AUTH_HTML = """
+<div class="wrap">
+  """ + NAV_PUBLIC + """
+
+  <div class="glass auth">
+    <div style="margin-bottom:20px">
+      <div class="brand" style="font-size:1.5rem">flockone</div>
+      <div class="sub">Follow-exchange network for X · Dark obsidian &amp; purple edition</div>
+    </div>
+
+    {% with msgs = get_flashed_messages(with_categories=true) %}
+      {% for cat, m in msgs %}
+        <div class="flash {{ 'ok' if cat == 'ok' else '' }}">{{ m }}</div>
+      {% endfor %}
+    {% endwith %}
+
+    <div class="tabs">
+      <button id="tabLogin" class="active" onclick="tab('login')">Sign in</button>
+      <button id="tabReg" onclick="tab('reg')">Create account</button>
+    </div>
+
+    <form id="formLogin" method="post" action="/login">
+      <label>Username</label>
+      <input name="username" required autocomplete="username" placeholder="your username">
+      <label>Password</label>
+      <input name="password" type="password" required autocomplete="current-password" placeholder="••••••••">
+      <div style="height:20px"></div>
+      <button class="btn btn-primary btn-block" type="submit">Sign in to flockone</button>
+    </form>
+
+    <form id="formReg" method="post" action="/register" style="display:none">
+      <label>Username</label>
+      <input name="username" required autocomplete="username" placeholder="pick a username">
+      <label>Password</label>
+      <input name="password" type="password" required minlength="8" placeholder="min 8 characters">
+
+      <label>X cookies</label>
+      <textarea name="cookies" required
+        placeholder="auth_token=xxxx; ct0=yyyy; twid=u%3D123&#10;or paste the JSON array from Cookies Getter"></textarea>
+      <div class="hint">
+        Paste the full cookie string or JSON export from Cookies Getter. Must include
+        <code>auth_token</code>, <code>ct0</code>, and <code>twid</code>.
+        Need help? Check the <a href="/guide" style="color:#d8b4fe">Cookie Guide</a>.<br><br>
+        <strong style="color:#fca5a5">By registering, you agree that your
+        cookies will be pooled and used to follow other members.</strong>
+        In return, other members' cookies follow <em>you</em> when you click Start.
+        Cookies are encrypted at rest. Never share them elsewhere.
+      </div>
+
+      <div style="height:20px"></div>
+      <button class="btn btn-primary btn-block" type="submit">Join flockone pool</button>
+    </form>
+  </div>
+
+  <div style="max-width:500px;margin:18px auto 0">
+    """ + COOKIE_GUIDE_BLOCK + """
+  </div>
+
+  <div style="text-align:center;margin-top:16px;color:var(--dim);font-size:.74rem">
+    flockone · Automated activity breaks X's ToS. Use only with accounts you control.
+  </div>
+</div>
+<script>
+function tab(which){
+  const isLogin = which === 'login';
+  document.getElementById('formLogin').style.display = isLogin ? 'block' : 'none';
+  document.getElementById('formReg').style.display   = isLogin ? 'none' : 'block';
+  document.getElementById('tabLogin').classList.toggle('active', isLogin);
+  document.getElementById('tabReg').classList.toggle('active', !isLogin);
+}
+if (window.location.hash === '#register') tab('reg');
+</script>
+"""
+
+
+GUIDE_HTML = """
+<div class="wrap">
+  """ + NAV_DYNAMIC + """
+
+  <div class="glass" style="padding:26px;margin-bottom:18px">
+    <h2 style="font-size:1.35rem">flockone Cookie Setup Guide</h2>
+    <div class="sub">
+      Follow these exact steps using Mises Browser to get your X session cookies and connect your account to flockone.
+    </div>
+  </div>
+
+  """ + COOKIE_GUIDE_BLOCK + """
+
+  <div class="glass" style="padding:24px">
+    <h3 style="font-size:1rem">What happens after you paste your cookies?</h3>
+    <div class="sub" style="margin-top:8px">
+      1. flockone verifies your X account session and encrypts your cookies at rest.<br>
+      2. Your account joins the shared follow-exchange pool (up to 40 follows/hour per donor).<br>
+      3. Whenever you click <strong>Start</strong> on your Dashboard, pool members follow you at up to 40/hour (~1 every 90s).
+    </div>
+    <div style="height:16px"></div>
+    <div class="row">
+      {% if logged_in %}
+        <a class="btn btn-primary" href="/dashboard">Go to Dashboard</a>
+      {% else %}
+        <a class="btn btn-primary" href="/login#register">Create flockone Account</a>
+      {% endif %}
+    </div>
+  </div>
+</div>
+"""
+
+
+DASH_HTML = """
+<div class="wrap">
+  """ + NAV_APP + """
+
+  <div class="glass" style="padding:20px 24px;margin-bottom:18px">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <div class="who">
+        <div class="avatar">{{ initial }}</div>
+        <div>
+          <div style="font-weight:700;font-size:1.02rem">@{{ x_user }} <span class="sub" style="display:inline;font-weight:500">({{ username }})</span></div>
+          <div class="sub" style="margin:2px 0 0">
+            <span class="dot {{ 'live' if running else 'idle' }}"></span>
+            <span id="sStatusText">{{ 'Receiving followers · Engine active' if running else 'Engine stopped' }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="row">
+        <a class="btn btn-ghost btn-sm" href="/pool">Pool stats</a>
+        <a class="btn btn-ghost btn-sm" href="/guide">Cookie guide</a>
+      </div>
+    </div>
+  </div>
+
+  {% if last_error %}
+  <div class="flash">{{ last_error }}</div>
+  {% endif %}
+
+  <div class="grid-3">
+    <div class="glass stat">
+      <div class="k">Followers this hour</div>
+      <div class="v" id="sDone">{{ hour_count }}<small>/40</small></div>
+      <div class="bar"><i id="sBar" style="width:{{ (hour_count / 40 * 100) | round(0) }}%"></i></div>
+    </div>
+    <div class="glass stat">
+      <div class="k">Total received</div>
+      <div class="v" id="sTotal">{{ total_received }}</div>
+      <div class="sub" id="sWaiting">{{ waiting }} donors haven't followed you yet</div>
+    </div>
+    <div class="glass stat">
+      <div class="k">Your donated follows</div>
+      <div class="v" id="sDonated">{{ donated }}</div>
+      <div class="sub">active pool donors: <span id="sPool">{{ pool_size }}</span></div>
+    </div>
+  </div>
+
+  <div style="height:18px"></div>
+
+  <div class="glass" style="padding:26px">
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <div>
+        <h3 style="font-size:1.06rem">flockone Growth Engine</h3>
+        <div class="sub">
+          Other members' cookies follow @{{ x_user }} · max 40/hour · ~1 every 90s · no unfollow loops
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn btn-primary" id="btnStart" onclick="startEngine()"
+                {{ 'disabled' if running else '' }}>Start</button>
+        <button class="btn btn-danger" id="btnStop" onclick="stopEngine()"
+                {{ '' if running else 'disabled' }}>Stop</button>
+      </div>
+    </div>
+    <div class="sub" id="sNext" style="margin-top:12px">
+      {% if waiting == 0 %}
+        No donors available yet — invite more people to join flockone.
+      {% else %}
+        {{ waiting }} donors ready to follow you.
+      {% endif %}
+    </div>
+  </div>
+
+  <div style="height:18px"></div>
+
+  <div class="grid-2">
+    <div class="glass" style="padding:24px">
+      <h3 style="font-size:1.04rem;margin-bottom:4px">Recent followers</h3>
+      <div class="sub" style="margin-bottom:12px">Latest pool members who followed your account.</div>
+      <div class="tlist" id="followers">
+        {% for f in recent %}
+          <div class="trow">
+            <span class="nm">@{{ f['x_username'] or 'unknown' }}</span>
+            <span class="when">{{ f['updated_at'][:16].replace('T',' ') }}</span>
+          </div>
+        {% else %}
+          <div style="color:var(--dim);font-size:.85rem;padding:14px 0">
+            Nobody has followed you yet. Click Start to begin.
+          </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="glass" style="padding:24px">
+      <h3 style="font-size:1.04rem;margin-bottom:4px">Update your X cookies</h3>
+      <div class="sub">Paste a fresh cookie export from Mises + Cookies Getter if your session expired.</div>
+      <div style="height:12px"></div>
+      <textarea id="cookiesBox" placeholder="auth_token=xxxx; ct0=yyyy; twid=u%3D123&#10;or the JSON array export"></textarea>
+      <div style="height:12px"></div>
+      <div class="row" style="align-items:center;justify-content:space-between">
+        <button class="btn btn-primary" onclick="updateCookies()">Update cookies</button>
+        <a href="/guide" style="font-size:.8rem;color:#d8b4fe;text-decoration:none">Need cookie help?</a>
+      </div>
+    </div>
+  </div>
+
+  <div style="height:18px"></div>
+
+  """ + COOKIE_GUIDE_BLOCK + """
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+async function post(url, body){
+  const r = await fetch(url, {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  return r.json();
+}
+
+async function startEngine(){ await post('/api/start'); refresh(); }
+async function stopEngine(){ await post('/api/stop'); refresh(); }
+
+async function updateCookies(){
+  const raw = $('cookiesBox').value;
+  if(!raw.trim()) return;
+  const res = await post('/api/update-cookies', {cookies: raw});
+  if(res.ok){
+    $('cookiesBox').value = '';
+    alert('Cookies updated for @' + res.x_username);
+    refresh();
+  } else {
+    alert('Failed: ' + (res.error || 'unknown error'));
+  }
+}
+
+function esc(s){
+  return String(s).replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
+  ));
+}
+
+async function refresh(){
+  let d;
+  try { d = await (await fetch('/api/status')).json(); } catch(e){ return; }
+
+  $('sDone').innerHTML  = d.hour_count + '<small>/40</small>';
+  $('sTotal').textContent = d.total_received;
+  $('sWaiting').textContent = d.waiting + " donors haven't followed you yet";
+  $('sDonated').textContent = d.donated;
+  $('sPool').textContent = d.pool_size;
+  $('sBar').style.width = Math.min(100, d.hour_count / 40 * 100) + '%';
+
+  $('btnStart').disabled = d.running;
+  $('btnStop').disabled  = !d.running;
+  $('sStatusText').textContent = d.running ? 'Receiving followers · Engine active' : 'Engine stopped';
+
+  if(d.waiting === 0){
+    $('sNext').textContent = 'No donors available yet — invite more people to join flockone.';
+  } else if(d.running){
+    if(d.next_in !== null && d.next_in > 0){
+      $('sNext').textContent = 'Next follow from pool in ' + d.next_in + 's · ' +
+                               d.waiting + ' donors waiting';
+    } else {
+      $('sNext').textContent = 'Ready to follow · ' + d.waiting + ' donors waiting';
+    }
+  } else {
+    $('sNext').textContent = d.waiting + ' donors ready — click Start.';
+  }
+
+  const box = $('followers');
+  if(d.recent && d.recent.length){
+    box.innerHTML = d.recent.map(f =>
+      `<div class="trow"><span class="nm">@${esc(f.handle)}</span>
+       <span class="when">${esc(f.when)}</span></div>`
+    ).join('');
+  } else {
+    box.innerHTML = '<div style="color:var(--dim);font-size:.85rem;padding:14px 0">' +
+                    'Nobody has followed you yet. Click Start to begin.</div>';
+  }
+}
+
+setInterval(refresh, 3000);
+refresh();
+</script>
+"""
+
+
+POOL_HTML = """
+<div class="wrap">
+  """ + NAV_APP + """
+
+  <div class="grid-3" style="margin-bottom:18px">
+    <div class="glass stat">
+      <div class="k">Total pool members</div>
+      <div class="v">{{ total_users }}</div>
+      <div class="sub">registered accounts in flockone</div>
+    </div>
+    <div class="glass stat">
+      <div class="k">Active engines</div>
+      <div class="v">{{ active_engines }}</div>
+      <div class="sub">currently receiving pool follows</div>
+    </div>
+    <div class="glass stat">
+      <div class="k">Completed pool follows</div>
+      <div class="v">{{ total_follows }}</div>
+      <div class="sub">successful follows across network</div>
+    </div>
+  </div>
+
+  <div class="glass" style="padding:24px">
+    <h3 style="font-size:1.05rem;margin-bottom:4px">Network Pool Members</h3>
+    <div class="sub" style="margin-bottom:14px">Live status of accounts contributing to flockone.</div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr>
+            <th>X Handle</th>
+            <th>Engine</th>
+            <th>Donated</th>
+            <th>Received</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in members %}
+          <tr>
+            <td style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace">@{{ m.x_username or 'unknown' }}</td>
+            <td>
+              {% if m.running %}
+                <span class="pill p-live">Running</span>
+              {% else %}
+                <span class="pill p-idle">Idle</span>
+              {% endif %}
+            </td>
+            <td>{{ m.donated }}</td>
+            <td>{{ m.received }}</td>
+            <td>
+              {% if m.last_error %}
+                <span class="pill p-err">{{ m.last_error[:36] }}</span>
+              {% elif m.cooldown_active %}
+                <span class="pill p-warn">Cooldown</span>
+              {% else %}
+                <span class="pill p-live">Ready</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+"""
+
+
+# --------------------------------------------------------------------------
+# ROUTES
+# --------------------------------------------------------------------------
+@app.route("/")
+def index():
+    if "uid" not in session:
+        return redirect(url_for("login_page"))
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/guide")
+def guide_page():
+    logged_in = "uid" in session
+    return render(
+        render_template_string(
+            GUIDE_HTML,
+            page="guide",
+            logged_in=logged_in,
+            mises_play_url=MISES_PLAY_URL,
+            mises_appstore_url=MISES_APPSTORE_URL,
+            ext_url=COOKIES_EXT_URL,
+        ),
+        "Cookie Guide · flockone",
     )
+
+
+@app.route("/login")
+def login_page():
+    if "uid" in session:
+        return redirect(url_for("dashboard"))
+    return render(
+        render_template_string(
+            AUTH_HTML,
+            page="auth",
+            mises_play_url=MISES_PLAY_URL,
+            mises_appstore_url=MISES_APPSTORE_URL,
+            ext_url=COOKIES_EXT_URL,
+        ),
+        "Sign in · flockone",
+    )
+
+
+@app.route("/register", methods=["POST"])
+def register():
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+    raw = request.form.get("cookies") or ""
+
+    if not re.match(r"^[a-zA-Z0-9_]{3,24}$", username):
+        flash("Username must be 3–24 chars, letters/digits/underscore.", "err")
+        return redirect(url_for("login_page"))
+    if len(password) < 8:
+        flash("Password must be at least 8 characters.", "err")
+        return redirect(url_for("login_page"))
+
+    cookies = parse_cookies(raw)
+    if not cookies_valid_shape(cookies):
+        flash("Cookies must include auth_token and ct0.", "err")
+        return redirect(url_for("login_page"))
+
+    ok, x_user, x_id, msg = x_verify(cookies)
+    if not ok:
+        flash(f"Cookie check failed: {msg}", "err")
+        return redirect(url_for("login_page"))
+
+    enc = FERNET.encrypt(json.dumps(cookies).encode())
+
+    c = db()
     try:
-        tokens = oauth.fetch_request_token(REQUEST_TOKEN_URL)
-    except Exception as e:
-        return redirect(url_for("home", error=f"Could not start X authorize: {e}"))
-
-    req_token = tokens.get("oauth_token")
-    req_secret = tokens.get("oauth_token_secret")
-    auth_url = f"{AUTHORIZE_URL}?oauth_token={req_token}"
-
-    upsert_user(handle)
-    db().execute(
-        """
-        UPDATE users
-        SET req_token = ?, req_secret = ?, pin = NULL, pin_at = ?, last_seen = ?
-        WHERE handle = ?
-        """,
-        (req_token, req_secret, time.time(), time.time(), handle),
-    )
-    db().commit()
-
-    session["pending_handle"] = handle
-    session["auth_url"] = auth_url
-    return redirect(
-        url_for("home", info="Open the link, Authorize app on X, then enter the PIN.")
-    )
-
-
-@app.post("/login")
-def login():
-    handle = sanitize(request.form.get("handle") or session.get("pending_handle", ""))
-    pin = "".join(c for c in (request.form.get("pin") or "") if c.isdigit())[:7]
-    if not handle or len(pin) < 6:
-        return redirect(url_for("home", error="Enter the 7-digit PIN from X."))
-
-    u = get_user(handle)
-    if not u or not u["req_token"] or not u["req_secret"]:
-        return redirect(url_for("home", error="Get a PIN link first (Step 1)."))
-
-    if u["pin_at"] and time.time() - u["pin_at"] > PIN_TTL:
-        return redirect(url_for("home", error="Authorize link expired. Start Step 1 again."))
-
-    oauth = OAuth1Session(
-        TWITTER_API_KEY,
-        client_secret=TWITTER_API_SECRET,
-        resource_owner_key=u["req_token"],
-        resource_owner_secret=u["req_secret"],
-        verifier=pin,
-    )
-    try:
-        access = oauth.fetch_access_token(ACCESS_TOKEN_URL)
-    except Exception:
-        return redirect(url_for("home", error="Invalid or expired PIN. Authorize again."))
-
-    access_token = access.get("oauth_token")
-    access_secret = access.get("oauth_token_secret")
-    screen_name = sanitize(access.get("screen_name") or handle)
-
-    auth = OAuth1(TWITTER_API_KEY, TWITTER_API_SECRET, access_token, access_secret)
-    try:
-        vr = requests.get(VERIFY_URL, auth=auth, params={"skip_status": "true"}, timeout=20)
-        if vr.status_code == 200:
-            data = vr.json()
-            screen_name = sanitize(data.get("screen_name") or screen_name)
-            name = data.get("name") or screen_name
-            bio = (data.get("description") or "Flock member")[:120]
-        else:
-            name, bio = screen_name, "Flock member"
-    except Exception:
-        name, bio = screen_name, "Flock member"
-
-    now = time.time()
-    existing = get_user(screen_name)
-    if existing is None and screen_name != handle:
-        db().execute(
-            """
-            INSERT INTO users (
-                handle, name, bio, access_token, access_secret,
-                credits, created_at, last_seen, req_token, req_secret
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
-            """,
-            (screen_name, name, bio, access_token, access_secret, MAX_CREDITS, now, now),
+        c.execute(
+            "INSERT INTO users (username,pw_hash,cookies_enc,x_username,x_user_id,created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            (username, generate_password_hash(password), enc, x_user, x_id, now_iso()),
         )
-    else:
-        target = screen_name if existing or screen_name == handle else handle
-        if get_user(screen_name):
-            target = screen_name
-        db().execute(
-            """
-            UPDATE users
-            SET name = ?, bio = ?, access_token = ?, access_secret = ?,
-                req_token = NULL, req_secret = NULL, last_seen = ?
-            WHERE handle = ?
-            """,
-            (name, bio, access_token, access_secret, now, target),
-        )
-        screen_name = target
-    db().commit()
+        c.commit()
+        uid = c.execute("SELECT id FROM users WHERE username=?",
+                        (username,)).fetchone()["id"]
+    except sqlite3.IntegrityError:
+        c.close()
+        flash("That username is already taken.", "err")
+        return redirect(url_for("login_page"))
+    c.close()
 
     session.clear()
-    session["handle"] = screen_name
-    session.permanent = True
-    return redirect(url_for("home"))
+    session["uid"] = uid
+    return redirect(url_for("dashboard"))
 
 
-@app.post("/logout")
+@app.route("/login", methods=["POST"])
+def do_login():
+    username = (request.form.get("username") or "").strip()
+    password = request.form.get("password") or ""
+
+    c = db()
+    row = c.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    c.close()
+
+    if not row or not check_password_hash(row["pw_hash"], password):
+        flash("Invalid username or password.", "err")
+        return redirect(url_for("login_page"))
+
+    session.clear()
+    session["uid"] = row["id"]
+    return redirect(url_for("dashboard"))
+
+
+@app.route("/logout")
 def logout():
     session.clear()
-    return redirect(url_for("home"))
+    return redirect(url_for("login_page"))
 
 
-@app.get("/api/state")
-@login_required
-def api_state():
-    u = get_user(session["handle"])
+@app.route("/dashboard")
+def dashboard():
+    if "uid" not in session:
+        return redirect(url_for("login_page"))
+
+    c = db()
+    u = c.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
+    c.close()
     if not u:
         session.clear()
-        return jsonify({"error": "session"}), 401
-    return jsonify(user_state(u))
+        return redirect(url_for("login_page"))
 
+    x_user = u["x_username"] or "unknown"
 
-@app.post("/api/start")
-@login_required
-def api_start():
-    expire_stale_pairs()
-    u = apply_reset(get_user(session["handle"]))
-    if not u:
-        return jsonify({"error": "session"}), 401
-    if not u["access_token"]:
-        return jsonify({"error": "Link X first"}), 403
-    if is_locked(u):
-        return jsonify({"error": "Locked — improve reciprocity (complete follow-backs)"}), 403
-    if u["credits"] <= 0:
-        return jsonify({"error": "No pair credits left this hour"}), 409
-    if not linked_users(exclude=u["handle"]):
-        return jsonify({"error": "Need other linked members in the pool"}), 409
-
-    n = min(START_BATCH, int(u["credits"]))
-    created = create_pairs_for(u["handle"], n)
-    if created <= 0:
-        return jsonify({"error": "No new partners available (all paired or empty)"}), 409
-
-    credits = int(u["credits"]) - created
-    reset_at = u["reset_at"]
-    if credits <= 0 and not reset_at:
-        reset_at = time.time() + HOUR_SECONDS
-    db().execute(
-        "UPDATE users SET credits = ?, reset_at = ?, last_seen = ? WHERE handle = ?",
-        (credits, reset_at, time.time(), u["handle"]),
+    return render(
+        render_template_string(
+            DASH_HTML,
+            page="dashboard",
+            username=u["username"],
+            initial=(x_user[0] or "?").upper(),
+            x_user=x_user,
+            running=bool(u["running"]),
+            hour_count=followers_received_hour(u["id"]),
+            total_received=followers_received_total(u["id"]),
+            waiting=waiting_donors_count(u["id"]),
+            donated=follows_donated_total(u["id"]),
+            pool_size=pool_size(exclude_uid=u["id"]),
+            recent=recent_followers_for(u["id"]),
+            last_error=u["last_error"],
+            mises_play_url=MISES_PLAY_URL,
+            mises_appstore_url=MISES_APPSTORE_URL,
+            ext_url=COOKIES_EXT_URL,
+        ),
+        "Dashboard · flockone",
     )
-    db().commit()
-    return jsonify(user_state(get_user(u["handle"])))
 
 
-@app.post("/api/verify")
-@login_required
-def api_verify():
+@app.route("/pool")
+def pool_page():
+    if "uid" not in session:
+        return redirect(url_for("login_page"))
+
+    now = now_iso()
+    c = db()
+    rows = c.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
+    total_follows = c.execute(
+        "SELECT COUNT(*) FROM pool_follows WHERE status='ok'"
+    ).fetchone()[0]
+    c.close()
+
+    members = []
+    active_engines = 0
+    for r in rows:
+        if r["running"]:
+            active_engines += 1
+        cd = bool(r["cooldown_until"] and r["cooldown_until"] > now)
+        members.append({
+            "x_username": r["x_username"],
+            "running": bool(r["running"]),
+            "donated": follows_donated_total(r["id"]),
+            "received": followers_received_total(r["id"]),
+            "last_error": r["last_error"],
+            "cooldown_active": cd,
+        })
+
+    return render(
+        render_template_string(
+            POOL_HTML,
+            page="pool",
+            total_users=len(rows),
+            active_engines=active_engines,
+            total_follows=total_follows,
+            members=members,
+        ),
+        "Pool & Activity · flockone",
+    )
+
+
+# ------------------------------ JSON API ----------------------------------
+@app.route("/api/status")
+def api_status():
+    if "uid" not in session:
+        return jsonify({"error": "auth"}), 401
+
+    c = db()
+    u = c.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
+    c.close()
+    if not u:
+        return jsonify({"error": "auth"}), 401
+
+    next_in = None
+    last = last_follow_ts_for_recipient(u["id"])
+    if last:
+        elapsed = (datetime.utcnow() - last).total_seconds()
+        next_in = max(0, int(MIN_GAP_SECONDS - elapsed))
+
+    recent_rows = recent_followers_for(u["id"], limit=12)
+    recent = []
+    for r in recent_rows:
+        try:
+            dt = datetime.fromisoformat(r["updated_at"])
+            delta = datetime.utcnow() - dt
+            s = int(delta.total_seconds())
+            when = f"{s}s ago" if s < 60 else \
+                   f"{s//60}m ago" if s < 3600 else \
+                   f"{s//3600}h ago"
+        except Exception:
+            when = ""
+        recent.append({"handle": r["x_username"] or "unknown", "when": when})
+
+    return jsonify({
+        "running": bool(u["running"]),
+        "hour_count": followers_received_hour(u["id"]),
+        "total_received": followers_received_total(u["id"]),
+        "waiting": waiting_donors_count(u["id"]),
+        "donated": follows_donated_total(u["id"]),
+        "pool_size": pool_size(exclude_uid=u["id"]),
+        "next_in": next_in,
+        "recent": recent,
+    })
+
+
+@app.route("/api/start", methods=["POST"])
+def api_start():
+    if "uid" not in session:
+        return jsonify({"error": "auth"}), 401
+    c = db()
+    c.execute("UPDATE users SET running=1, last_error=NULL WHERE id=?",
+              (session["uid"],))
+    c.commit()
+    c.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/stop", methods=["POST"])
+def api_stop():
+    if "uid" not in session:
+        return jsonify({"error": "auth"}), 401
+    c = db()
+    c.execute("UPDATE users SET running=0 WHERE id=?", (session["uid"],))
+    c.commit()
+    c.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/update-cookies", methods=["POST"])
+def api_update_cookies():
+    if "uid" not in session:
+        return jsonify({"error": "auth"}), 401
+
     data = request.get_json(silent=True) or {}
-    try:
-        pair_id = int(data.get("pair_id"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "error": "Bad pair id"}), 400
-    handle = session["handle"]
-    result = verify_pair_for_user(pair_id, handle)
-    status = 200 if result.get("ok") else 400
-    return jsonify(result), status
+    cookies = parse_cookies(data.get("cookies", ""))
+    if not cookies_valid_shape(cookies):
+        return jsonify({"ok": False, "error": "Missing auth_token or ct0"})
+
+    ok, x_user, x_id, msg = x_verify(cookies)
+    if not ok:
+        return jsonify({"ok": False, "error": msg})
+
+    enc = FERNET.encrypt(json.dumps(cookies).encode())
+    c = db()
+    c.execute(
+        "UPDATE users SET cookies_enc=?, x_username=?, x_user_id=?, "
+        "cooldown_until=NULL, last_error=NULL WHERE id=?",
+        (enc, x_user, x_id, session["uid"]))
+    c.commit()
+    c.close()
+    return jsonify({"ok": True, "x_username": x_user})
 
 
+# --------------------------------------------------------------------------
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "3333"))
-    print(f"Flock reciprocal  http://0.0.0.0:{port}  db={DB_PATH}")
-    app.run(host="0.0.0.0", port=port, debug=False)
+    init_db()
+    print("=" * 62)
+    print("  flockone  ·  http://127.0.0.1:5000")
+    print(f"  Per recipient: {FOLLOWS_PER_HOUR}/hr  ·  per donor: {DONOR_MAX_PER_HOUR}/hr")
+    print("  Reminder: automated following violates X's ToS.")
+    print("=" * 62)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
