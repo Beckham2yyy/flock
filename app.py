@@ -22,7 +22,7 @@ DISCLAIMER / READ BEFORE RUNNING
   State this clearly and loudly.
 
 Run:
-    pip install flask requests cryptography werkzeug
+    pip install flask requests curl_cffi cryptography werkzeug
     python app.py
 """
 
@@ -36,6 +36,11 @@ import threading
 from datetime import datetime, timedelta
 
 import requests
+try:
+    from curl_cffi import requests as cf_requests
+except Exception:
+    cf_requests = None
+
 from flask import (Flask, request, session, redirect, url_for,
                    render_template_string, jsonify, flash)
 from cryptography.fernet import Fernet
@@ -45,24 +50,8 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # CONFIG
 # --------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_DB_PATH = os.path.join(BASE_DIR, "app.db")
-TMP_DB_PATH = "/tmp/app.db"
+DB_PATH = os.path.join(BASE_DIR, "app.db")
 KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
-TMP_KEY_PATH = "/tmp/fernet.key"
-
-
-def resolve_db_path():
-    for candidate in (DEFAULT_DB_PATH, TMP_DB_PATH):
-        try:
-            conn = sqlite3.connect(candidate, timeout=30)
-            conn.close()
-            return candidate
-        except sqlite3.OperationalError:
-            continue
-    return TMP_DB_PATH
-
-
-DB_PATH = resolve_db_path()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
@@ -93,22 +82,16 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 def get_fernet():
     if os.environ.get("FERNET_KEY"):
         return Fernet(os.environ["FERNET_KEY"].encode())
-    for path in (KEY_PATH, TMP_KEY_PATH):
-        if os.path.exists(path):
-            with open(path, "rb") as f:
-                return Fernet(f.read().strip())
+    if os.path.exists(KEY_PATH):
+        with open(KEY_PATH, "rb") as f:
+            return Fernet(f.read().strip())
     k = Fernet.generate_key()
-    for path in (KEY_PATH, TMP_KEY_PATH):
-        try:
-            with open(path, "wb") as f:
-                f.write(k)
-            try:
-                os.chmod(path, 0o600)
-            except Exception:
-                pass
-            return Fernet(k)
-        except OSError:
-            continue
+    with open(KEY_PATH, "wb") as f:
+        f.write(k)
+    try:
+        os.chmod(KEY_PATH, 0o600)
+    except Exception:
+        pass
     return Fernet(k)
 
 
@@ -155,9 +138,6 @@ def init_db():
     """)
     c.commit()
     c.close()
-
-
-init_db()
 
 
 def now_iso():
@@ -207,12 +187,67 @@ def x_headers(cookies: dict) -> dict:
         "x-twitter-active-user": "yes",
         "x-twitter-auth-type": "OAuth2Session",
         "x-twitter-client-language": "en",
-        "content-type": "application/x-www-form-urlencoded",
         "accept": "*/*",
+        "accept-language": "en-US,en;q=0.9",
+        "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
         "origin": "https://x.com",
         "referer": "https://x.com/",
         "user-agent": USER_AGENT,
     }
+
+
+def _http_get(url: str, headers: dict, cookies: dict, params: dict, timeout: int = 20):
+    if cf_requests is not None:
+        return cf_requests.get(
+            url,
+            headers=headers,
+            cookies=cookies,
+            params=params,
+            timeout=timeout,
+            impersonate="chrome124",
+        )
+    return requests.get(
+        url,
+        headers=headers,
+        cookies=cookies,
+        params=params,
+        timeout=timeout,
+    )
+
+
+def _http_post(url: str, headers: dict, cookies: dict, data: dict, timeout: int = 25):
+    post_headers = dict(headers)
+    post_headers["content-type"] = "application/x-www-form-urlencoded"
+    if cf_requests is not None:
+        return cf_requests.post(
+            url,
+            headers=post_headers,
+            cookies=cookies,
+            data=data,
+            timeout=timeout,
+            impersonate="chrome124",
+        )
+    return requests.post(
+        url,
+        headers=post_headers,
+        cookies=cookies,
+        data=data,
+        timeout=timeout,
+    )
+
+
+def _is_cloudflare_block(resp) -> bool:
+    body = (getattr(resp, "text", "") or "")
+    return (
+        "Attention Required! | Cloudflare" in body
+        or "cf-browser-verification" in body
+        or ("Cloudflare" in body and "Ray ID" in body)
+    )
 
 
 def _extract_user_id(cookies: dict):
@@ -253,8 +288,7 @@ def x_verify(cookies: dict):
     }
 
     try:
-        r = requests.get(url, headers=x_headers(cookies),
-                         cookies=cookies, params=params, timeout=20)
+        r = _http_get(url, x_headers(cookies), cookies, params, timeout=20)
     except Exception as e:
         return False, None, None, f"Network error: {e}"
 
@@ -273,6 +307,10 @@ def x_verify(cookies: dict):
             return True, screen_name, user_id, "ok"
         except (KeyError, TypeError):
             return False, None, None, "Bad response shape from X GraphQL"
+    if _is_cloudflare_block(r):
+        return False, None, None, (
+            "Blocked by Cloudflare challenge (install curl_cffi or try another network/IP)."
+        )
     if r.status_code in (401, 403):
         return False, None, None, "Cookies rejected by X (expired/invalid)."
     if r.status_code == 404:
@@ -292,10 +330,10 @@ def x_follow(cookies: dict, target: str):
     payload = {"user_id": target} if target.isdigit() else {"screen_name": target}
 
     try:
-        r = requests.post(
+        r = _http_post(
             "https://x.com/i/api/1.1/friendships/create.json",
-            headers=x_headers(cookies), cookies=cookies,
-            data=payload, timeout=25,
+            x_headers(cookies), cookies,
+            payload, timeout=25,
         )
     except Exception as e:
         return "err", f"network: {e}"
@@ -304,6 +342,8 @@ def x_follow(cookies: dict, target: str):
         return "ok", "followed"
     if r.status_code == 429:
         return "ratelimit", "rate limited (429)"
+    if _is_cloudflare_block(r):
+        return "err", "cloudflare challenge (403)"
 
     if r.status_code in (401, 403):
         try:
