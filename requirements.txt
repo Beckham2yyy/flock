@@ -1,5 +1,6 @@
-flask
-requests
-curl_cffi<0.17.0
-cryptography
-werkzeug
+flask>=3.0,<4.0
+requests>=2.31,<3.0
+curl_cffi>=0.7,<1.0
+cryptography>=42.0,<45.0
+werkzeug>=3.0,<4.0
+psycopg[binary]>=3.1,<4.0

@@ -22,7 +22,7 @@ DISCLAIMER / READ BEFORE RUNNING
   State this clearly and loudly.
 
 Run:
-    pip install flask requests curl_cffi cryptography werkzeug
+    pip install flask requests curl_cffi cryptography werkzeug "psycopg[binary]"
     python app.py
 """
 
@@ -30,7 +30,6 @@ import os
 import re
 import json
 import time
-import sqlite3
 import secrets
 import threading
 from datetime import datetime, timedelta
@@ -41,6 +40,9 @@ try:
 except Exception:
     cf_requests = None
 
+import psycopg
+from psycopg.rows import dict_row
+
 from flask import (Flask, request, session, redirect, url_for,
                    render_template_string, jsonify, flash)
 from cryptography.fernet import Fernet
@@ -50,7 +52,10 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # CONFIG
 # --------------------------------------------------------------------------
 BASE_DIR = "/tmp" if os.environ.get("VERCEL") else os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "app.db")
+DATABASE_URL = (
+    os.environ.get("DATABASE_URL")
+    or "postgresql://neondb_owner:npg_Ih4UFGdrok2O@ep-lingering-breeze-bek64ep9-pooler.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+).strip()
 KEY_PATH = os.environ.get("KEY_PATH") or os.path.join(BASE_DIR, "fernet.key")
 PROXY_URL = (os.environ.get("PROXY_URL") or "").strip()
 CRON_SECRET = (os.environ.get("CRON_SECRET") or "").strip()
@@ -104,23 +109,46 @@ FERNET = get_fernet()
 # --------------------------------------------------------------------------
 # DATABASE
 # --------------------------------------------------------------------------
+class PgConnWrapper:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def _prep_sql(self, sql: str) -> str:
+        return sql.replace("?", "%s")
+
+    def execute(self, sql: str, params=()):
+        cur = self._conn.cursor()
+        cur.execute(self._prep_sql(sql), params)
+        return cur
+
+    def executescript(self, script: str):
+        cur = self._conn.cursor()
+        for stmt in script.split(";"):
+            stmt = stmt.strip()
+            if stmt:
+                cur.execute(self._prep_sql(stmt))
+        cur.close()
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
 def db():
-    parent = os.path.dirname(os.path.abspath(DB_PATH))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=30)
-    conn.row_factory = sqlite3.Row
-    return conn
+    conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=False)
+    return PgConnWrapper(conn)
 
 
 def init_db():
     c = db()
     c.executescript("""
     CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
         pw_hash TEXT NOT NULL,
-        cookies_enc BLOB NOT NULL,
+        cookies_enc BYTEA NOT NULL,
         x_username TEXT,
         x_user_id TEXT,
         running INTEGER DEFAULT 0,
@@ -129,7 +157,7 @@ def init_db():
         created_at TEXT
     );
     CREATE TABLE IF NOT EXISTS pool_follows (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        id SERIAL PRIMARY KEY,
         donor_user_id INTEGER NOT NULL,
         recipient_user_id INTEGER NOT NULL,
         status TEXT DEFAULT 'pending',
@@ -394,10 +422,10 @@ def x_follow(cookies: dict, target: str):
 def pool_size(exclude_uid=None):
     c = db()
     if exclude_uid:
-        n = c.execute("SELECT COUNT(*) FROM users WHERE id != ?",
-                      (exclude_uid,)).fetchone()[0]
+        n = c.execute("SELECT COUNT(*) AS cnt FROM users WHERE id != ?",
+                      (exclude_uid,)).fetchone()["cnt"]
     else:
-        n = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        n = c.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
     c.close()
     return n
 
@@ -405,9 +433,9 @@ def pool_size(exclude_uid=None):
 def followers_received_total(recipient_id):
     c = db()
     n = c.execute(
-        "SELECT COUNT(*) FROM pool_follows "
+        "SELECT COUNT(*) AS cnt FROM pool_follows "
         "WHERE recipient_user_id=? AND status IN ('ok','skipped')",
-        (recipient_id,)).fetchone()[0]
+        (recipient_id,)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -416,9 +444,9 @@ def followers_received_hour(recipient_id):
     hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
     c = db()
     n = c.execute(
-        "SELECT COUNT(*) FROM pool_follows "
+        "SELECT COUNT(*) AS cnt FROM pool_follows "
         "WHERE recipient_user_id=? AND status='ok' AND updated_at>?",
-        (recipient_id, hour_ago)).fetchone()[0]
+        (recipient_id, hour_ago)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -426,8 +454,8 @@ def followers_received_hour(recipient_id):
 def follows_donated_total(donor_id):
     c = db()
     n = c.execute(
-        "SELECT COUNT(*) FROM pool_follows WHERE donor_user_id=? AND status='ok'",
-        (donor_id,)).fetchone()[0]
+        "SELECT COUNT(*) AS cnt FROM pool_follows WHERE donor_user_id=? AND status='ok'",
+        (donor_id,)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -435,13 +463,13 @@ def follows_donated_total(donor_id):
 def waiting_donors_count(recipient_id):
     c = db()
     n = c.execute(
-        """SELECT COUNT(*) FROM users u
+        """SELECT COUNT(*) AS cnt FROM users u
            WHERE u.id != ?
              AND u.id NOT IN (
                  SELECT donor_user_id FROM pool_follows
                  WHERE recipient_user_id=? AND status IN ('ok','skipped','donor_dead')
              )""",
-        (recipient_id, recipient_id)).fetchone()[0]
+        (recipient_id, recipient_id)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -502,9 +530,9 @@ def record_pool_follow(donor_id, recipient_id, status, err=None):
                  (donor_user_id, recipient_user_id, status, err, updated_at)
                VALUES (?,?,?,?,?)
                ON CONFLICT(donor_user_id, recipient_user_id) DO UPDATE SET
-                 status=excluded.status,
-                 err=excluded.err,
-                 updated_at=excluded.updated_at""",
+                 status=EXCLUDED.status,
+                 err=EXCLUDED.err,
+                 updated_at=EXCLUDED.updated_at""",
             (donor_id, recipient_id, status, err, now_iso()))
         c.commit()
     except Exception as e:
@@ -566,7 +594,10 @@ def process_recipient(recipient):
         return
 
     try:
-        cookies = json.loads(FERNET.decrypt(donor["cookies_enc"]).decode())
+        raw_enc = donor["cookies_enc"]
+        if isinstance(raw_enc, memoryview):
+            raw_enc = raw_enc.tobytes()
+        cookies = json.loads(FERNET.decrypt(raw_enc).decode())
     except Exception:
         record_pool_follow(donor["id"], rid, "donor_dead", "cookie decrypt failed")
         return
@@ -1450,7 +1481,7 @@ def register():
         c.commit()
         uid = c.execute("SELECT id FROM users WHERE username=?",
                         (username,)).fetchone()["id"]
-    except sqlite3.IntegrityError:
+    except psycopg.errors.UniqueViolation:
         c.close()
         flash("That username is already taken.", "err")
         return redirect(url_for("login_page"))
@@ -1531,8 +1562,8 @@ def pool_page():
     c = db()
     rows = c.execute("SELECT * FROM users ORDER BY id ASC").fetchall()
     total_follows = c.execute(
-        "SELECT COUNT(*) FROM pool_follows WHERE status='ok'"
-    ).fetchone()[0]
+        "SELECT COUNT(*) AS cnt FROM pool_follows WHERE status='ok'"
+    ).fetchone()["cnt"]
     c.close()
 
     members = []
