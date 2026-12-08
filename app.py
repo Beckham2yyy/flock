@@ -52,6 +52,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "app.db")
 KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
+PROXY_URL = (os.environ.get("PROXY_URL") or "").strip()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
@@ -201,13 +202,21 @@ def x_headers(cookies: dict) -> dict:
     }
 
 
+def _proxies_arg():
+    if PROXY_URL:
+        return {"http": PROXY_URL, "https": PROXY_URL}
+    return None
+
+
 def _http_get(url: str, headers: dict, cookies: dict, params: dict, timeout: int = 20):
+    proxies = _proxies_arg()
     if cf_requests is not None:
         return cf_requests.get(
             url,
             headers=headers,
             cookies=cookies,
             params=params,
+            proxies=proxies,
             timeout=timeout,
             impersonate="chrome124",
         )
@@ -216,6 +225,7 @@ def _http_get(url: str, headers: dict, cookies: dict, params: dict, timeout: int
         headers=headers,
         cookies=cookies,
         params=params,
+        proxies=proxies,
         timeout=timeout,
     )
 
@@ -223,12 +233,14 @@ def _http_get(url: str, headers: dict, cookies: dict, params: dict, timeout: int
 def _http_post(url: str, headers: dict, cookies: dict, data: dict, timeout: int = 25):
     post_headers = dict(headers)
     post_headers["content-type"] = "application/x-www-form-urlencoded"
+    proxies = _proxies_arg()
     if cf_requests is not None:
         return cf_requests.post(
             url,
             headers=post_headers,
             cookies=cookies,
             data=data,
+            proxies=proxies,
             timeout=timeout,
             impersonate="chrome124",
         )
@@ -237,6 +249,7 @@ def _http_post(url: str, headers: dict, cookies: dict, data: dict, timeout: int 
         headers=post_headers,
         cookies=cookies,
         data=data,
+        proxies=proxies,
         timeout=timeout,
     )
 
