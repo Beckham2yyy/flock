@@ -49,9 +49,9 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # --------------------------------------------------------------------------
 # CONFIG
 # --------------------------------------------------------------------------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "app.db")
-KEY_PATH = os.path.join(BASE_DIR, "fernet.key")
+BASE_DIR = "/tmp" if os.environ.get("VERCEL") else os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "app.db")
+KEY_PATH = os.environ.get("KEY_PATH") or os.path.join(BASE_DIR, "fernet.key")
 PROXY_URL = (os.environ.get("PROXY_URL") or "").strip()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
@@ -87,9 +87,10 @@ def get_fernet():
         with open(KEY_PATH, "rb") as f:
             return Fernet(f.read().strip())
     k = Fernet.generate_key()
-    with open(KEY_PATH, "wb") as f:
-        f.write(k)
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(KEY_PATH)), exist_ok=True)
+        with open(KEY_PATH, "wb") as f:
+            f.write(k)
         os.chmod(KEY_PATH, 0o600)
     except Exception:
         pass
@@ -103,6 +104,9 @@ FERNET = get_fernet()
 # DATABASE
 # --------------------------------------------------------------------------
 def db():
+    parent = os.path.dirname(os.path.abspath(DB_PATH))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
@@ -143,6 +147,12 @@ def init_db():
 
 def now_iso():
     return datetime.utcnow().isoformat()
+
+
+try:
+    init_db()
+except Exception as e:
+    print("[init_db] warning:", e)
 
 
 # --------------------------------------------------------------------------
@@ -593,7 +603,8 @@ def worker_loop():
         time.sleep(5)
 
 
-threading.Thread(target=worker_loop, daemon=True).start()
+if not os.environ.get("VERCEL"):
+    threading.Thread(target=worker_loop, daemon=True).start()
 
 
 # --------------------------------------------------------------------------
