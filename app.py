@@ -53,6 +53,7 @@ BASE_DIR = "/tmp" if os.environ.get("VERCEL") else os.path.dirname(os.path.abspa
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(BASE_DIR, "app.db")
 KEY_PATH = os.environ.get("KEY_PATH") or os.path.join(BASE_DIR, "fernet.key")
 PROXY_URL = (os.environ.get("PROXY_URL") or "").strip()
+CRON_SECRET = (os.environ.get("CRON_SECRET") or "").strip()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
@@ -586,20 +587,30 @@ def process_recipient(recipient):
                        None if status in ("ok", "skipped") else msg)
 
 
+def run_worker_tick(blocking: bool = True):
+    acquired = worker_lock.acquire(blocking=blocking)
+    if not acquired:
+        return False
+    try:
+        c = db()
+        recipients = c.execute("SELECT * FROM users WHERE running=1").fetchall()
+        c.close()
+        for r in recipients:
+            try:
+                process_recipient(r)
+            except Exception as e:
+                print("[worker] recipient error:", e)
+        return True
+    except Exception as e:
+        print("[worker] tick error:", e)
+        return False
+    finally:
+        worker_lock.release()
+
+
 def worker_loop():
     while True:
-        try:
-            with worker_lock:
-                c = db()
-                recipients = c.execute("SELECT * FROM users WHERE running=1").fetchall()
-                c.close()
-                for r in recipients:
-                    try:
-                        process_recipient(r)
-                    except Exception as e:
-                        print("[worker] recipient error:", e)
-        except Exception as e:
-            print("[worker] loop error:", e)
+        run_worker_tick(blocking=True)
         time.sleep(5)
 
 
@@ -1553,10 +1564,24 @@ def pool_page():
 
 
 # ------------------------------ JSON API ----------------------------------
+@app.route("/api/tick", methods=["GET", "POST"])
+def api_tick():
+    if CRON_SECRET:
+        auth = request.headers.get("Authorization", "")
+        token = auth.removeprefix("Bearer ").strip() or (request.args.get("secret") or "").strip()
+        if token != CRON_SECRET:
+            return jsonify({"error": "unauthorized"}), 401
+    ran = run_worker_tick(blocking=True)
+    return jsonify({"ok": True, "ran": ran})
+
+
 @app.route("/api/status")
 def api_status():
     if "uid" not in session:
         return jsonify({"error": "auth"}), 401
+
+    if os.environ.get("VERCEL"):
+        run_worker_tick(blocking=False)
 
     c = db()
     u = c.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
@@ -1605,6 +1630,8 @@ def api_start():
               (session["uid"],))
     c.commit()
     c.close()
+    if os.environ.get("VERCEL"):
+        run_worker_tick(blocking=False)
     return jsonify({"ok": True})
 
 
