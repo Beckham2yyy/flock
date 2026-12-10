@@ -30,6 +30,8 @@ import os
 import re
 import json
 import time
+import base64
+import hashlib
 import secrets
 import threading
 from datetime import datetime, timedelta
@@ -78,7 +80,10 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+app.secret_key = (
+    os.environ.get("SECRET_KEY")
+    or hashlib.sha256(f"flockone-session:{DATABASE_URL}".encode()).hexdigest()
+)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
@@ -89,18 +94,11 @@ app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 def get_fernet():
     if os.environ.get("FERNET_KEY"):
         return Fernet(os.environ["FERNET_KEY"].encode())
-    if os.path.exists(KEY_PATH):
+    if not os.environ.get("VERCEL") and os.path.exists(KEY_PATH):
         with open(KEY_PATH, "rb") as f:
             return Fernet(f.read().strip())
-    k = Fernet.generate_key()
-    try:
-        os.makedirs(os.path.dirname(os.path.abspath(KEY_PATH)), exist_ok=True)
-        with open(KEY_PATH, "wb") as f:
-            f.write(k)
-        os.chmod(KEY_PATH, 0o600)
-    except Exception:
-        pass
-    return Fernet(k)
+    digest = hashlib.sha256(f"flockone-fernet:{DATABASE_URL}".encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
 
 
 FERNET = get_fernet()
@@ -170,6 +168,8 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_pf_donor
         ON pool_follows(donor_user_id, status, updated_at);
     """)
+    # Recover any donor_dead rows caused by ephemeral /tmp fernet key rotations on Vercel
+    c.execute("DELETE FROM pool_follows WHERE status='donor_dead'")
     c.commit()
     c.close()
 
@@ -461,15 +461,17 @@ def follows_donated_total(donor_id):
 
 
 def waiting_donors_count(recipient_id):
+    now = now_iso()
     c = db()
     n = c.execute(
         """SELECT COUNT(*) AS cnt FROM users u
            WHERE u.id != ?
+             AND (u.cooldown_until IS NULL OR u.cooldown_until < ?)
              AND u.id NOT IN (
                  SELECT donor_user_id FROM pool_follows
                  WHERE recipient_user_id=? AND status IN ('ok','skipped','donor_dead')
              )""",
-        (recipient_id, recipient_id)).fetchone()["cnt"]
+        (recipient_id, now, recipient_id)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -491,7 +493,7 @@ def last_follow_ts_for_recipient(recipient_id):
 
 def get_next_donor(recipient_id):
     """Pick a pool member who hasn't followed recipient yet, isn't at their
-    own hourly cap, isn't in cooldown, and has done the least work recently."""
+    own hourly cap, isn't in cooldown, and has donated the fewest follows so far."""
     hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
     now = now_iso()
     c = db()
@@ -510,11 +512,15 @@ def get_next_donor(recipient_id):
                    AND status='ok'
                    AND updated_at>?
              ) < ?
-           ORDER BY COALESCE(
+           ORDER BY
+             (SELECT COUNT(*) FROM pool_follows
+              WHERE donor_user_id=u.id AND status='ok') ASC,
+             COALESCE(
                (SELECT MAX(updated_at) FROM pool_follows
                 WHERE donor_user_id=u.id),
                '1970-01-01'
-           ) ASC
+             ) ASC,
+             u.id DESC
            LIMIT 1""",
         (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR),
     ).fetchone()
@@ -614,8 +620,12 @@ def process_recipient(recipient):
                            "Cookies expired — please update in settings")
         return
 
-    record_pool_follow(donor["id"], rid, status,
-                       None if status in ("ok", "skipped") else msg)
+    if status == "err":
+        set_donor_cooldown(donor["id"], 120, msg)
+        record_pool_follow(donor["id"], rid, status, msg)
+        return
+
+    record_pool_follow(donor["id"], rid, status, None)
 
 
 def run_worker_tick(blocking: bool = True):
@@ -624,7 +634,15 @@ def run_worker_tick(blocking: bool = True):
         return False
     try:
         c = db()
-        recipients = c.execute("SELECT * FROM users WHERE running=1").fetchall()
+        recipients = c.execute(
+            """SELECT u.* FROM users u
+               WHERE u.running=1
+               ORDER BY COALESCE(
+                   (SELECT MAX(updated_at) FROM pool_follows
+                    WHERE recipient_user_id=u.id AND status='ok'),
+                   '1970-01-01'
+               ) ASC, u.id ASC"""
+        ).fetchall()
         c.close()
         for r in recipients:
             try:
@@ -1697,6 +1715,8 @@ def api_update_cookies():
         "UPDATE users SET cookies_enc=?, x_username=?, x_user_id=?, "
         "cooldown_until=NULL, last_error=NULL WHERE id=?",
         (enc, x_user, x_id, session["uid"]))
+    c.execute("DELETE FROM pool_follows WHERE donor_user_id=? AND status='donor_dead'",
+              (session["uid"],))
     c.commit()
     c.close()
     return jsonify({"ok": True, "x_username": x_user})
