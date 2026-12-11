@@ -517,10 +517,10 @@ def get_next_donor(recipient_id):
               WHERE donor_user_id=u.id AND status='ok') ASC,
              COALESCE(
                (SELECT MAX(updated_at) FROM pool_follows
-                WHERE donor_user_id=u.id),
+                WHERE donor_user_id=u.id AND status='ok'),
                '1970-01-01'
              ) ASC,
-             u.id DESC
+             u.id ASC
            LIMIT 1""",
         (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR),
     ).fetchone()
@@ -611,16 +611,19 @@ def process_recipient(recipient):
     status, msg = x_follow(cookies, target)
 
     if status == "ratelimit":
+        print(f"[worker] donor={donor['id']} recipient={rid} -> ratelimit: {msg}")
         set_donor_cooldown(donor["id"], COOLDOWN_ON_429, msg)
         return
 
     if status == "deadauth":
+        print(f"[worker] donor={donor['id']} recipient={rid} -> deadauth: {msg}")
         record_pool_follow(donor["id"], rid, "donor_dead", msg)
         set_donor_cooldown(donor["id"], 86400 * 365,
                            "Cookies expired — please update in settings")
         return
 
     if status == "err":
+        print(f"[worker] donor={donor['id']} recipient={rid} -> err: {msg}")
         set_donor_cooldown(donor["id"], 120, msg)
         record_pool_follow(donor["id"], rid, status, msg)
         return
