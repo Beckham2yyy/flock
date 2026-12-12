@@ -399,16 +399,20 @@ def x_follow(cookies: dict, target: str):
 
     if r.status_code in (401, 403):
         try:
-            codes = {e.get("code") for e in r.json().get("errors", [])}
+            errors = r.json().get("errors", [])
+            codes = {e.get("code") for e in errors}
+            messages = [e.get("message") for e in errors if e.get("message")]
         except Exception:
             codes = set()
+            messages = []
         if 160 in codes:
             return "skipped", "already following"
         if 162 in codes:
             return "skipped", "blocked by target"
         if 32 in codes or 89 in codes:
             return "deadauth", "cookies invalidated"
-        return "err", f"HTTP {r.status_code}"
+        detail = "; ".join(messages) if messages else (r.text or "").strip()[:200]
+        return "err", f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}"
 
     if r.status_code == 404:
         return "err", "follow endpoint 404 (needs GraphQL migration)"
