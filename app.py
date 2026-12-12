@@ -374,7 +374,7 @@ def x_verify(cookies: dict):
 def x_follow(cookies: dict, target: str):
     """
     target: numeric user id or @screen_name.
-    Returns (status, msg): ok | skipped | err | ratelimit | deadauth
+    Returns (status, msg): ok | skipped | err | notfound | ratelimit | deadauth
     """
     target = target.strip().lstrip("@")
     if not target:
@@ -412,6 +412,8 @@ def x_follow(cookies: dict, target: str):
         if 32 in codes or 89 in codes:
             return "deadauth", "cookies invalidated"
         detail = "; ".join(messages) if messages else (r.text or "").strip()[:200]
+        if any(c in codes for c in (50, 63, 108)) or "cannot find specified user" in detail.lower():
+            return "notfound", detail or "Cannot find specified user"
         return "err", f"HTTP {r.status_code}: {detail}" if detail else f"HTTP {r.status_code}"
 
     if r.status_code == 404:
@@ -615,6 +617,18 @@ def process_recipient(recipient):
         return
 
     status, msg = x_follow(cookies, target)
+
+    if status == "notfound":
+        print(f"[worker] recipient={rid} target={target} -> notfound: {msg}; stopping recipient")
+        c = db()
+        c.execute(
+            "UPDATE users SET running=0, last_error=? WHERE id=?",
+            (f"Target user not found/suspended ({msg})", rid),
+        )
+        c.commit()
+        c.close()
+        record_pool_follow(donor["id"], rid, "err", msg)
+        return
 
     if status == "ratelimit":
         print(f"[worker] donor={donor['id']} recipient={rid} -> ratelimit: {msg}")
