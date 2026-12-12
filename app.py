@@ -461,6 +461,7 @@ def follows_donated_total(donor_id):
 
 
 def waiting_donors_count(recipient_id):
+    hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
     now = now_iso()
     c = db()
     n = c.execute(
@@ -470,8 +471,14 @@ def waiting_donors_count(recipient_id):
              AND u.id NOT IN (
                  SELECT donor_user_id FROM pool_follows
                  WHERE recipient_user_id=? AND status IN ('ok','skipped','donor_dead')
-             )""",
-        (recipient_id, now, recipient_id)).fetchone()["cnt"]
+             )
+             AND (
+                 SELECT COUNT(*) FROM pool_follows
+                 WHERE donor_user_id=u.id
+                   AND status='ok'
+                   AND updated_at>?
+             ) < ?""",
+        (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -492,8 +499,8 @@ def last_follow_ts_for_recipient(recipient_id):
 
 
 def get_next_donor(recipient_id):
-    """Pick a pool member who hasn't followed recipient yet, isn't at their
-    own hourly cap, isn't in cooldown, and has donated the fewest follows so far."""
+    """Pick an eligible pool member who hasn't followed recipient yet, isn't at their
+    own hourly cap, and isn't in cooldown, balancing pool usage with randomization."""
     hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
     now = now_iso()
     c = db()
@@ -515,12 +522,7 @@ def get_next_donor(recipient_id):
            ORDER BY
              (SELECT COUNT(*) FROM pool_follows
               WHERE donor_user_id=u.id AND status='ok') ASC,
-             COALESCE(
-               (SELECT MAX(updated_at) FROM pool_follows
-                WHERE donor_user_id=u.id AND status='ok'),
-               '1970-01-01'
-             ) ASC,
-             u.id ASC
+             RANDOM()
            LIMIT 1""",
         (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR),
     ).fetchone()
@@ -636,16 +638,28 @@ def run_worker_tick(blocking: bool = True):
     if not acquired:
         return False
     try:
+        now = now_iso()
         c = db()
+        c.execute(
+            """UPDATE users
+               SET cooldown_until=NULL, last_error=NULL
+               WHERE cooldown_until IS NOT NULL AND cooldown_until < ?""",
+            (now,),
+        )
         recipients = c.execute(
             """SELECT u.* FROM users u
                WHERE u.running=1
-               ORDER BY COALESCE(
+               ORDER BY
+                 (SELECT COUNT(*) FROM pool_follows
+                  WHERE recipient_user_id=u.id AND status='ok') ASC,
+                 COALESCE(
                    (SELECT MAX(updated_at) FROM pool_follows
                     WHERE recipient_user_id=u.id AND status='ok'),
                    '1970-01-01'
-               ) ASC, u.id ASC"""
+                 ) ASC,
+                 u.id DESC"""
         ).fetchall()
+        c.commit()
         c.close()
         for r in recipients:
             try:
@@ -1633,7 +1647,7 @@ def api_status():
         return jsonify({"error": "auth"}), 401
 
     if os.environ.get("VERCEL"):
-        run_worker_tick(blocking=False)
+        run_worker_tick(blocking=True)
 
     c = db()
     u = c.execute("SELECT * FROM users WHERE id=?", (session["uid"],)).fetchone()
@@ -1683,7 +1697,7 @@ def api_start():
     c.commit()
     c.close()
     if os.environ.get("VERCEL"):
-        run_worker_tick(blocking=False)
+        run_worker_tick(blocking=True)
     return jsonify({"ok": True})
 
 
