@@ -64,8 +64,8 @@ CRON_SECRET = (os.environ.get("CRON_SECRET") or "").strip()
 
 FOLLOWS_PER_HOUR = 40        # per recipient (the user who clicked Start)
 DONOR_MAX_PER_HOUR = 40      # per donor cookie (respects X limits)
-MIN_GAP_SECONDS = int(3600 / FOLLOWS_PER_HOUR)   # 90s between follows for one recipient
-COOLDOWN_ON_429 = 15 * 60                        # pause a donor after rate limit
+MIN_GAP_SECONDS = 0          # restrictions removed
+COOLDOWN_ON_429 = 0          # restrictions removed
 
 MISES_PLAY_URL = "https://play.google.com/store/apps/details?id=site.mises.browser_stable"
 MISES_APPSTORE_URL = "https://apps.apple.com/us/app/mises-browser/id6451129542"
@@ -467,24 +467,15 @@ def follows_donated_total(donor_id):
 
 
 def waiting_donors_count(recipient_id):
-    hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
-    now = now_iso()
     c = db()
     n = c.execute(
         """SELECT COUNT(*) AS cnt FROM users u
            WHERE u.id != ?
-             AND (u.cooldown_until IS NULL OR u.cooldown_until < ?)
              AND u.id NOT IN (
                  SELECT donor_user_id FROM pool_follows
-                 WHERE recipient_user_id=? AND status IN ('ok','skipped','donor_dead')
-             )
-             AND (
-                 SELECT COUNT(*) FROM pool_follows
-                 WHERE donor_user_id=u.id
-                   AND status='ok'
-                   AND updated_at>?
-             ) < ?""",
-        (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR)).fetchone()["cnt"]
+                 WHERE recipient_user_id=? AND status IN ('ok','skipped')
+             )""",
+        (recipient_id, recipient_id)).fetchone()["cnt"]
     c.close()
     return n
 
@@ -505,32 +496,19 @@ def last_follow_ts_for_recipient(recipient_id):
 
 
 def get_next_donor(recipient_id):
-    """Pick an eligible pool member who hasn't followed recipient yet, isn't at their
-    own hourly cap, and isn't in cooldown, balancing pool usage with randomization."""
-    hour_ago = (datetime.utcnow() - timedelta(hours=1)).isoformat()
-    now = now_iso()
+    """Pick a random eligible pool member who hasn't followed recipient yet."""
     c = db()
     row = c.execute(
         """SELECT u.* FROM users u
            WHERE u.id != ?
-             AND (u.cooldown_until IS NULL OR u.cooldown_until < ?)
              AND u.id NOT IN (
                  SELECT donor_user_id FROM pool_follows
                  WHERE recipient_user_id=?
-                   AND status IN ('ok','skipped','donor_dead')
+                   AND status IN ('ok','skipped')
              )
-             AND (
-                 SELECT COUNT(*) FROM pool_follows
-                 WHERE donor_user_id=u.id
-                   AND status='ok'
-                   AND updated_at>?
-             ) < ?
-           ORDER BY
-             (SELECT COUNT(*) FROM pool_follows
-              WHERE donor_user_id=u.id AND status='ok') ASC,
-             RANDOM()
+           ORDER BY RANDOM()
            LIMIT 1""",
-        (recipient_id, now, recipient_id, hour_ago, DONOR_MAX_PER_HOUR),
+        (recipient_id, recipient_id),
     ).fetchone()
     c.close()
     return row
@@ -556,16 +534,7 @@ def record_pool_follow(donor_id, recipient_id, status, err=None):
 
 
 def set_donor_cooldown(donor_id, seconds, err=None):
-    until = (datetime.utcnow() + timedelta(seconds=seconds)).isoformat()
-    c = db()
-    if err:
-        c.execute("UPDATE users SET cooldown_until=?, last_error=? WHERE id=?",
-                  (until, err, donor_id))
-    else:
-        c.execute("UPDATE users SET cooldown_until=? WHERE id=?",
-                  (until, donor_id))
-    c.commit()
-    c.close()
+    return
 
 
 def recent_followers_for(recipient_id, limit=12):
@@ -596,59 +565,43 @@ def process_recipient(recipient):
     if not target:
         return
 
-    if followers_received_hour(rid) >= FOLLOWS_PER_HOUR:
-        return
+    while True:
+        donor = get_next_donor(rid)
+        if not donor:
+            break
 
-    last = last_follow_ts_for_recipient(rid)
-    if last and (datetime.utcnow() - last).total_seconds() < MIN_GAP_SECONDS:
-        return
+        try:
+            raw_enc = donor["cookies_enc"]
+            if isinstance(raw_enc, memoryview):
+                raw_enc = raw_enc.tobytes()
+            cookies = json.loads(FERNET.decrypt(raw_enc).decode())
+        except Exception:
+            record_pool_follow(donor["id"], rid, "err", "cookie decrypt failed")
+            continue
 
-    donor = get_next_donor(rid)
-    if not donor:
-        return
+        status, msg = x_follow(cookies, target)
 
-    try:
-        raw_enc = donor["cookies_enc"]
-        if isinstance(raw_enc, memoryview):
-            raw_enc = raw_enc.tobytes()
-        cookies = json.loads(FERNET.decrypt(raw_enc).decode())
-    except Exception:
-        record_pool_follow(donor["id"], rid, "donor_dead", "cookie decrypt failed")
-        return
+        if status == "notfound":
+            print(f"[worker] recipient={rid} target={target} -> notfound: {msg}")
+            record_pool_follow(donor["id"], rid, "err", msg)
+            continue
 
-    status, msg = x_follow(cookies, target)
+        if status == "ratelimit":
+            print(f"[worker] donor={donor['id']} recipient={rid} -> ratelimit: {msg}")
+            record_pool_follow(donor["id"], rid, "err", msg)
+            continue
 
-    if status == "notfound":
-        print(f"[worker] recipient={rid} target={target} -> notfound: {msg}; stopping recipient")
-        c = db()
-        c.execute(
-            "UPDATE users SET running=0, last_error=? WHERE id=?",
-            (f"Target user not found/suspended ({msg})", rid),
-        )
-        c.commit()
-        c.close()
-        record_pool_follow(donor["id"], rid, "err", msg)
-        return
+        if status == "deadauth":
+            print(f"[worker] donor={donor['id']} recipient={rid} -> deadauth: {msg}")
+            record_pool_follow(donor["id"], rid, "err", msg)
+            continue
 
-    if status == "ratelimit":
-        print(f"[worker] donor={donor['id']} recipient={rid} -> ratelimit: {msg}")
-        set_donor_cooldown(donor["id"], COOLDOWN_ON_429, msg)
-        return
+        if status == "err":
+            print(f"[worker] donor={donor['id']} recipient={rid} -> err: {msg}")
+            record_pool_follow(donor["id"], rid, status, msg)
+            continue
 
-    if status == "deadauth":
-        print(f"[worker] donor={donor['id']} recipient={rid} -> deadauth: {msg}")
-        record_pool_follow(donor["id"], rid, "donor_dead", msg)
-        set_donor_cooldown(donor["id"], 86400 * 365,
-                           "Cookies expired — please update in settings")
-        return
-
-    if status == "err":
-        print(f"[worker] donor={donor['id']} recipient={rid} -> err: {msg}")
-        set_donor_cooldown(donor["id"], 120, msg)
-        record_pool_follow(donor["id"], rid, status, msg)
-        return
-
-    record_pool_follow(donor["id"], rid, status, None)
+        record_pool_follow(donor["id"], rid, status, None)
 
 
 def run_worker_tick(blocking: bool = True):
@@ -656,26 +609,11 @@ def run_worker_tick(blocking: bool = True):
     if not acquired:
         return False
     try:
-        now = now_iso()
         c = db()
-        c.execute(
-            """UPDATE users
-               SET cooldown_until=NULL, last_error=NULL
-               WHERE cooldown_until IS NOT NULL AND cooldown_until < ?""",
-            (now,),
-        )
         recipients = c.execute(
             """SELECT u.* FROM users u
                WHERE u.running=1
-               ORDER BY
-                 (SELECT COUNT(*) FROM pool_follows
-                  WHERE recipient_user_id=u.id AND status='ok') ASC,
-                 COALESCE(
-                   (SELECT MAX(updated_at) FROM pool_follows
-                    WHERE recipient_user_id=u.id AND status='ok'),
-                   '1970-01-01'
-                 ) ASC,
-                 u.id DESC"""
+               ORDER BY u.id DESC"""
         ).fetchall()
         c.commit()
         c.close()
